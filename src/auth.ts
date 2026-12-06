@@ -951,11 +951,22 @@ export function registerAntigravitySlashCommand(
               const lines = [
                 'Google Antigravity 纯 JS OAuth 登录（无需 CLI 二进制）：',
                 '',
-                '1. 在浏览器中打开下方链接并完成 Google 登录授权：',
+                ...(flow.localStartUrl
+                  ? [
+                      '【推荐方式】直接点下方短链接（由本机 302 自动跳转到完整 Google 授权页，避免手机聊天框截断或把 & 转义导致 400 response_type 错误）：',
+                      flow.localStartUrl,
+                      '',
+                      '【备用方式】如果手机浏览器打不开 localhost，请复制下方代码块里的完整链接，直接粘贴到浏览器地址栏打开：',
+                    ]
+                  : [
+                      '1. 请整段复制下方代码块里的完整链接，直接粘贴到浏览器地址栏打开（勿使用可能截断 & 参数的预览跳转）：',
+                    ]),
+                '```text',
                 flow.authUrl,
+                '```',
                 '',
                 flow.loopbackListening
-                  ? '2. 本机已开启 http://localhost:8085/callback 自动监听：如浏览器跳转后显示「登录成功」，即可直接使用；若手机浏览器提示无法打开 localhost，请复制地址栏完整的 http://localhost:8085/callback?code=... 链接并发送：'
+                  ? '2. 完成 Google 授权后，若页面显示「登录成功」即自动完成；若浏览器提示无法打开 localhost:8085，请复制地址栏完整的 http://localhost:8085/callback?code=... 链接并发送：'
                   : '2. 授权后浏览器会跳转到 http://localhost:8085/callback?code=...（页面打不开属于正常现象），请复制地址栏完整链接并发送：',
                 '/antigravity login <粘贴回调链接或授权码>',
                 '',

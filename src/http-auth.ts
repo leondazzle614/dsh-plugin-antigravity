@@ -71,6 +71,8 @@ export interface ResolvedHttpAuthContext {
 
 export interface StartedHttpOAuthFlow {
   readonly authUrl: string
+  /** Short local redirect URL (`http://localhost:8085/start`) with no query params, immune to chat autolink truncation or `&amp;` escaping. */
+  readonly localStartUrl?: string
   readonly redirectUri: string
   readonly state: string
   readonly loopbackListening: boolean
@@ -215,19 +217,22 @@ export function clearPendingHttpOAuthSession(isolatedDir: string): void {
 }
 
 export function buildAntigravityAuthorizationUrl(state: string, codeChallenge: string, redirectUri = ANTIGRAVITY_OAUTH_REDIRECT_URI): string {
-  const params = new URLSearchParams({
-    client_id: ANTIGRAVITY_OAUTH_CLIENT_ID,
-    redirect_uri: redirectUri,
-    response_type: 'code',
-    scope: ANTIGRAVITY_OAUTH_SCOPES,
-    state,
-    code_challenge: codeChallenge,
-    code_challenge_method: 'S256',
-    access_type: 'offline',
-    prompt: 'consent',
-    include_granted_scopes: 'true',
-  })
-  return `${ANTIGRAVITY_OAUTH_AUTHORIZE_URL}?${params.toString()}`
+  // Encode spaces as %20 (rather than '+') and place response_type=code first for maximum
+  // compatibility across mobile browsers and link parsers.
+  const entries: ReadonlyArray<readonly [string, string]> = [
+    ['response_type', 'code'],
+    ['client_id', ANTIGRAVITY_OAUTH_CLIENT_ID],
+    ['redirect_uri', redirectUri],
+    ['scope', ANTIGRAVITY_OAUTH_SCOPES],
+    ['state', state],
+    ['code_challenge', codeChallenge],
+    ['code_challenge_method', 'S256'],
+    ['access_type', 'offline'],
+    ['prompt', 'consent'],
+    ['include_granted_scopes', 'true'],
+  ]
+  const query = entries.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')
+  return `${ANTIGRAVITY_OAUTH_AUTHORIZE_URL}?${query}`
 }
 
 export function parseOAuthCallbackInput(rawInput: string): { readonly code: string; readonly state?: string } {
@@ -407,6 +412,14 @@ export class AntigravityHttpAuthManager {
     const server = http.createServer(async (req, res) => {
       try {
         const parsed = new URL(req.url || '/', `http://127.0.0.1:${ANTIGRAVITY_OAUTH_CALLBACK_PORT}`)
+        if (parsed.pathname === '/start' || parsed.pathname === '/') {
+          res.writeHead(302, {
+            location: authUrl,
+            'cache-control': 'no-store',
+          })
+          res.end()
+          return
+        }
         if (parsed.pathname !== '/callback') {
           res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
           res.end('Not found')
@@ -499,6 +512,7 @@ export class AntigravityHttpAuthManager {
 
     return {
       authUrl,
+      ...(loopbackListening ? { localStartUrl: `http://localhost:${ANTIGRAVITY_OAUTH_CALLBACK_PORT}/start` } : {}),
       redirectUri,
       state,
       loopbackListening,
