@@ -18,6 +18,7 @@ import type { AttachmentReader } from './acp-stream.js'
 import {
   AntigravityHttpAuthManager,
   buildAntigravityUserAgent,
+  formatNetworkError,
   getForwardBaseUrls,
   getMetadataBaseUrls,
   type ResolvedHttpAuthContext,
@@ -1210,7 +1211,7 @@ export class AntigravityHttpClient {
         throw new LlmError('Gemini API request aborted', 'ABORTED', { cause: error })
       }
       throw new LlmError(
-        `Gemini API network request failed: ${error instanceof Error ? error.message : String(error)}`,
+        `Gemini API network request failed: ${formatNetworkError(error)}`,
         'TRANSPORT',
         { cause: error },
       )
@@ -1284,7 +1285,7 @@ export class AntigravityHttpClient {
           throw new LlmError('Antigravity HTTP request aborted', 'ABORTED', { cause: error })
         }
         lastFailure = new LlmError(
-          `Antigravity Cloud Code network error (${baseUrl}): ${error instanceof Error ? error.message : String(error)}`,
+          `Antigravity Cloud Code network error (${baseUrl}): ${formatNetworkError(error)}`,
           'TRANSPORT',
           { cause: error },
         )

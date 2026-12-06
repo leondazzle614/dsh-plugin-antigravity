@@ -310,6 +310,27 @@ function extractProjectIdField(raw: unknown): string | undefined {
   return undefined
 }
 
+export function formatNetworkError(error: unknown): string {
+  const seen = new Set<unknown>()
+  const walk = (val: unknown): string => {
+    if (seen.has(val)) return ''
+    seen.add(val)
+    if (val instanceof Error) {
+      const code = (val as NodeJS.ErrnoException).code
+      const head = code ? `${val.message} [${code}]` : val.message
+      const agg =
+        val instanceof AggregateError && val.errors.length > 0
+          ? ` (${val.errors.map(walk).filter(Boolean).join('; ')})`
+          : ''
+      const cause = val.cause !== undefined && val.cause !== null ? walk(val.cause) : ''
+      const suffix = cause && cause !== val.message ? `: ${cause}` : ''
+      return `${head}${agg}${suffix}`
+    }
+    return String(val)
+  }
+  return walk(error)
+}
+
 async function fetchWithTimeout(
   fetchImpl: typeof fetch,
   url: string,
@@ -322,6 +343,8 @@ async function fetchWithTimeout(
   const combinedSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
   try {
     return await fetchImpl(url, { ...init, signal: combinedSignal })
+  } catch (error) {
+    throw new Error(`Network request to ${url} failed: ${formatNetworkError(error)}`, { cause: error })
   } finally {
     clearTimeout(timer)
   }
@@ -375,12 +398,32 @@ export class AntigravityHttpAuthManager {
 
   /**
    * Starts a pure-JS PKCE Google OAuth login flow.
-   * Persists pending PKCE state to disk (survives app restart/backgrounding) and
-   * best-effort listens on `127.0.0.1:8085/callback` so local browsers complete automatically,
-   * while manual `/antigravity login <callback-url>` always works as fallback.
+   * Persists pending PKCE state to disk (survives app restart/backgrounding).
+   *
+   * On desktop platforms, best-effort listens on `127.0.0.1:8085` so local browsers complete
+   * automatically. On mobile platforms (`openharmony` / `android`), loopback listening is
+   * disabled by default because OS background suspension leaves the kernel TCP listen queue
+   * accepting connections without JS waking up—causing the browser redirect to hang instead
+   * of failing fast with `ERR_CONNECTION_REFUSED` so the user can copy the callback URL.
    */
-  async startLogin(onCompleted?: (resolved: ResolvedHttpAuthContext) => void | Promise<void>): Promise<StartedHttpOAuthFlow> {
+  async startLogin(
+    onCompletedOrOptions?:
+      | ((resolved: ResolvedHttpAuthContext) => void | Promise<void>)
+      | {
+          readonly onCompleted?: (resolved: ResolvedHttpAuthContext) => void | Promise<void>
+          readonly enableLoopback?: boolean
+        },
+  ): Promise<StartedHttpOAuthFlow> {
     this.stopLoopbackServer()
+
+    const onCompleted =
+      typeof onCompletedOrOptions === 'function' ? onCompletedOrOptions : onCompletedOrOptions?.onCompleted
+    const isMobilePlatform =
+      (process.platform as string) === 'openharmony' || (process.platform as string) === 'android'
+    const enableLoopback =
+      typeof onCompletedOrOptions === 'object' && onCompletedOrOptions?.enableLoopback !== undefined
+        ? onCompletedOrOptions.enableLoopback
+        : !isMobilePlatform
 
     const state = base64UrlEncode(randomBytes(32))
     const codeVerifier = base64UrlEncode(randomBytes(32))
@@ -395,6 +438,17 @@ export class AntigravityHttpAuthManager {
     })
 
     const authUrl = buildAntigravityAuthorizationUrl(state, codeChallenge, redirectUri)
+
+    if (!enableLoopback) {
+      return {
+        authUrl,
+        redirectUri,
+        state,
+        loopbackListening: false,
+        waitForCallback: () => Promise.resolve(null),
+        stopListener: () => {},
+      }
+    }
 
     let resolveCallback!: (value: ResolvedHttpAuthContext | null) => void
     let callbackSettled = false
@@ -416,42 +470,43 @@ export class AntigravityHttpAuthManager {
           res.writeHead(302, {
             location: authUrl,
             'cache-control': 'no-store',
+            connection: 'close',
           })
           res.end()
           return
         }
         if (parsed.pathname !== '/callback') {
-          res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+          res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' })
           res.end('Not found')
           return
         }
         const errParam = parsed.searchParams.get('error')
         if (errParam) {
-          res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' })
+          res.writeHead(400, { 'content-type': 'text/html; charset=utf-8', connection: 'close' })
           res.end(`<html><body><h3>Google OAuth Failed</h3><p>${errParam}</p></body></html>`)
           return
         }
         const code = parsed.searchParams.get('code')?.trim()
         const returnedState = parsed.searchParams.get('state')?.trim()
         if (!code || (returnedState && returnedState !== state)) {
-          res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' })
+          res.writeHead(400, { 'content-type': 'text/html; charset=utf-8', connection: 'close' })
           res.end('<html><body><h3>Invalid OAuth Callback</h3><p>Missing code or mismatched state.</p></body></html>')
           return
         }
 
         const resolved = await this.completeLoginWithCode(code, codeVerifier, redirectUri)
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', connection: 'close' })
         res.end(
           `<html><body style="font-family:sans-serif;padding:24px;"><h2>Google Antigravity 登录成功</h2>` +
             `<p>账号：${resolved.email ?? '已认证'}（Project: ${resolved.projectId}）</p>` +
             `<p>可以关闭此页面并返回 DSH / DSH Go。</p></body></html>`,
         )
-        await onCompleted?.(resolved)
+        void Promise.resolve(onCompleted?.(resolved)).catch(() => {})
         resolveCallback(resolved)
         this.stopLoopbackServer()
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        res.writeHead(500, { 'content-type': 'text/html; charset=utf-8' })
+        const message = formatNetworkError(error)
+        res.writeHead(500, { 'content-type': 'text/html; charset=utf-8', connection: 'close' })
         res.end(`<html><body><h3>Antigravity OAuth Exchange Failed</h3><pre>${message}</pre></body></html>`)
       }
     })

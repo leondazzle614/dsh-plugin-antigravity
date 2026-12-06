@@ -967,7 +967,7 @@ export function registerAntigravitySlashCommand(
                 '',
                 flow.loopbackListening
                   ? '2. 完成 Google 授权后，若页面显示「登录成功」即自动完成；若浏览器提示无法打开 localhost:8085，请复制地址栏完整的 http://localhost:8085/callback?code=... 链接并发送：'
-                  : '2. 授权后浏览器会跳转到 http://localhost:8085/callback?code=...（页面打不开属于正常现象），请复制地址栏完整链接并发送：',
+                  : '2. 点击 Google 页面上的「允许 / 确定」后，浏览器会立刻跳转到 http://localhost:8085/callback?state=...&code=... 并提示「无法访问此网站 / 连接被拒绝」（这是正常现象，不会卡死）。直接复制此时浏览器地址栏里的完整链接，回到这里发送：',
                 '/antigravity login <粘贴回调链接或授权码>',
                 '',
                 '（如已有 Antigravity refresh_token，也可直接发送：/antigravity login --refresh-token <token>）',
