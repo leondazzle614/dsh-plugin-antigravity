@@ -74,10 +74,32 @@ export function resolveAntigravityPlatform(
   if ((platform as string) === 'openharmony' || platform === 'android') {
     throw new Error(
       `Antigravity CLI is not supported on platform ${platform}/${arch} (no official HarmonyOS/mobile binary). ` +
-        `Connect DSH Go to a macOS, Windows, or Linux host to run native Antigravity ACP.`,
+        `Use pure-JS HTTPS Cloud Code mode (transport: "auto" or "http") with \`/antigravity login\`, or connect DSH Go to a macOS/Windows/Linux host.`,
     )
   }
   throw new Error(`Antigravity CLI is not supported on platform ${platform}/${arch}`)
+}
+
+export function resolveEffectiveTransport(options: {
+  readonly transport?: 'auto' | 'acp' | 'http'
+  readonly dshHome: string
+  readonly explicitPath?: string
+  readonly platform?: NodeJS.Platform
+  readonly arch?: string
+}): 'acp' | 'http' {
+  if (options.transport === 'http') return 'http'
+  if (options.transport === 'acp') return 'acp'
+  const platform = options.platform ?? process.platform
+  const arch = options.arch ?? process.arch
+  if (tryResolveAntigravityPlatform(platform, arch) !== undefined) {
+    return 'acp'
+  }
+  // If an explicit executable path exists on disk even on an unlisted platform, allow ACP;
+  // otherwise seamlessly activate zero-binary pure-JS Cloud Code HTTPS transport.
+  if (options.explicitPath && isExecutable(options.explicitPath, platform)) {
+    return 'acp'
+  }
+  return 'http'
 }
 
 export function isExecutable(

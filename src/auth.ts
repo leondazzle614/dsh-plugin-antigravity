@@ -22,12 +22,21 @@ import type {
   CliOperationControl,
 } from '@deepseek-ai/dsh-cli-account/types'
 import {
+  clearStoredHttpCredentials,
+  loadPendingHttpOAuthSession,
+  loadStoredHttpCredentials,
+  type AntigravityHttpAuthManager,
+  type ResolvedHttpAuthContext,
+} from './http-auth.js'
+import type { AntigravityHttpClient, AvailableModelQuota } from './http-client.js'
+import {
   ensureAntigravityBinary,
   findAntigravityBinary,
   installAntigravityBinary,
   managedCurrentBinaryPath,
   tryResolveAntigravityPlatform,
 } from './installation.js'
+import type { AntigravityModelCatalog } from './llm-catalog.js'
 import type { AcpSessionMappingRecord, AntigravityAuthMethod, AntigravityPluginConfig } from './types.js'
 
 const STRIPPED_ENV_KEYS = [
@@ -203,6 +212,8 @@ export function hasStoredAntigravityCredentials(
   appDataDir: string,
   authMethod: AntigravityAuthMethod,
   apiKeyEnv?: string,
+  refreshTokenOverride?: string,
+  refreshTokenEnv?: string,
 ): boolean {
   if (authMethod === 'gemini-api-key') {
     const keyName = apiKeyEnv || 'GEMINI_API_KEY'
@@ -211,10 +222,15 @@ export function hasStoredAntigravityCredentials(
   if (authMethod === 'agent-platform') {
     return Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS)
   }
+  if (loadStoredHttpCredentials(isolatedDir)) return true
+  if (refreshTokenOverride?.trim()) return true
+  const rtEnvName = refreshTokenEnv?.trim() || 'ANTIGRAVITY_REFRESH_TOKEN'
+  if (process.env[rtEnvName]?.trim()) return true
   return collectCredentialFiles([join(isolatedDir, appDataDir), isolatedDir]).length > 0
 }
 
 export function clearStoredAntigravityCredentials(isolatedDir: string, appDataDir: string): void {
+  clearStoredHttpCredentials(isolatedDir)
   for (const file of collectCredentialFiles([join(isolatedDir, appDataDir), isolatedDir])) {
     try {
       rmSync(file, { force: true })
@@ -477,13 +493,24 @@ const DICTIONARIES: CliAccountDictionaries<AntigravityTextKey> = {
   },
 }
 
+export interface AntigravityHttpIntegration {
+  readonly effectiveTransport: 'acp' | 'http'
+  readonly authManager: AntigravityHttpAuthManager
+  readonly httpClient: AntigravityHttpClient
+  readonly catalog: AntigravityModelCatalog
+  readonly refreshModels: (signal?: AbortSignal) => Promise<Readonly<Record<string, AvailableModelQuota>>>
+}
+
 export function registerAntigravityCliAccount(
   ctx: Context,
   dshHome: string,
   config: AntigravityPluginConfig,
   isolatedDir: string,
+  httpIntegration?: AntigravityHttpIntegration,
 ): void {
   ctx.inject(['cliAccounts'], (accountCtx) => {
+    const isHttpMode = httpIntegration?.effectiveTransport === 'http'
+
     const resolvedBin = (): string => {
       const found = findAntigravityBinary({ dshHome, explicitPath: config.binaryPath })
       if (found !== undefined) return found
@@ -494,6 +521,18 @@ export function registerAntigravityCliAccount(
     }
 
     const checkState = (control: CliOperationControl<AntigravityAccountState, AntigravityPhase, AntigravityCommand>): void => {
+      if (isHttpMode) {
+        const authed = hasStoredAntigravityCredentials(
+          isolatedDir,
+          config.appDataDir,
+          config.authMethod,
+          config.apiKeyEnv,
+          config.refreshToken,
+          config.refreshTokenEnv,
+        )
+        control.publish({ state: authed ? 'connected' : 'signed-out' })
+        return
+      }
       const bin = findAntigravityBinary({ dshHome, explicitPath: config.binaryPath })
       if (!bin) {
         control.publish({ state: 'not-installed' })
@@ -504,6 +543,8 @@ export function registerAntigravityCliAccount(
         config.appDataDir,
         config.authMethod,
         config.apiKeyEnv,
+        config.refreshToken,
+        config.refreshTokenEnv,
       )
       control.publish({ state: authed ? 'connected' : 'signed-out' })
     }
@@ -519,15 +560,16 @@ export function registerAntigravityCliAccount(
       packageName: 'dsh-plugin-antigravity',
       cli: {
         product: 'Antigravity',
-        program: process.platform === 'win32' ? 'agy' : 'antigravity',
-        executable: resolvedBin(),
+        program: isHttpMode ? 'antigravity-https' : process.platform === 'win32' ? 'agy' : 'antigravity',
+        executable: isHttpMode ? 'https://cloudcode-pa.googleapis.com' : resolvedBin(),
       },
       // Keep `prepare` non-downloading so passive page-load checks stay instant & offline-safe;
       // actual CLI download runs explicitly when the user starts `sign-in` or runs a turn.
+      // In pure-JS HTTPS mode (e.g. HarmonyOS openharmony/arm64), no binary is required.
       prepare: {
         phase: 'checking',
         unprepared: { state: 'not-installed' },
-        ready: () => findAntigravityBinary({ dshHome, explicitPath: config.binaryPath }) !== undefined,
+        ready: () => isHttpMode || findAntigravityBinary({ dshHome, explicitPath: config.binaryPath }) !== undefined,
         run: async () => {},
       },
       account: { state: 'unchecked' },
@@ -541,7 +583,24 @@ export function registerAntigravityCliAccount(
         }
         if (kind === 'sign-out') {
           control.stage('signing-out')
+          httpIntegration?.authManager.clearCredentials()
           clearStoredAntigravityCredentials(isolatedDir, config.appDataDir)
+          checkState(control)
+          return
+        }
+        if (isHttpMode && httpIntegration) {
+          control.stage('authorizing')
+          const flow = await httpIntegration.authManager.startLogin(async () => {
+            await httpIntegration.refreshModels().catch(() => {})
+          })
+          control.offer(flow.authUrl)
+          const completed = await flow.waitForCallback(signal)
+          if (!completed) {
+            throw new Error(
+              'OAuth loopback did not receive the callback. Complete sign-in in your browser, copy the redirected http://localhost:8085/callback?code=... URL, and run `/antigravity login <callback-url>` in chat.',
+            )
+          }
+          control.stage('checking')
           checkState(control)
           return
         }
@@ -677,12 +736,13 @@ export function registerAntigravityCliAccount(
       },
     }
 
-    const initiallyInstalled = findAntigravityBinary({ dshHome, explicitPath: config.binaryPath }) !== undefined
+    const initiallyReady =
+      isHttpMode || findAntigravityBinary({ dshHome, explicitPath: config.binaryPath }) !== undefined
     const handle = accountCtx.cliAccounts.register({
       ...registration,
-      account: initiallyInstalled ? { state: 'unchecked' } : { state: 'not-installed' },
+      account: initiallyReady ? { state: 'unchecked' } : { state: 'not-installed' },
     })
-    if (initiallyInstalled) {
+    if (initiallyReady) {
       handle.refresh()
     }
   })
@@ -702,16 +762,33 @@ interface HostCommandRegistry {
   }): () => void
 }
 
+function formatHttpLoginSuccess(
+  resolved: ResolvedHttpAuthContext,
+  modelCount: number,
+  topModels: readonly string[],
+): string {
+  const lines = [
+    `Signed in to Google Antigravity (pure-JS HTTPS mode).`,
+    ...(resolved.email ? [`- Account: ${resolved.email}`] : []),
+    `- Project ID: ${resolved.projectId}`,
+    ...(resolved.planType ? [`- Plan: ${resolved.planType}`] : []),
+    `- Models available: ${modelCount}${topModels.length > 0 ? ` (${topModels.slice(0, 6).join(', ')}${topModels.length > 6 ? ', …' : ''})` : ''}`,
+    '',
+    'You can now select an Antigravity model directly in DSH / DSH Go.',
+  ]
+  return lines.join('\n')
+}
+
 /**
- * Registers the `/antigravity` slash command (`status` | `login` | `logout`) when the host
- * mounts `@deepseek-ai/dsh-commands`. This provides first-class sign-in and diagnostics
- * inside chat on all DSH versions, including Desktop `0.2.2-rc.5` where `cliAccounts` is absent.
+ * Registers the `/antigravity` slash command (`status` | `login` | `models` | `logout`) when the host
+ * mounts `@deepseek-ai/dsh-commands`. Works on Desktop, CLI/Web, and HarmonyOS DSH Go (pure-JS HTTPS).
  */
 export function registerAntigravitySlashCommand(
   ctx: Context,
   dshHome: string,
   config: AntigravityPluginConfig,
   isolatedDir: string,
+  httpIntegration?: AntigravityHttpIntegration,
 ): void {
   ;(ctx as unknown as {
     inject: (
@@ -719,36 +796,62 @@ export function registerAntigravitySlashCommand(
       callback: (cmdCtx: Context & { commands: HostCommandRegistry }) => void,
     ) => void
   }).inject(['commands'], (cmdCtx) => {
+    const isHttpMode = httpIntegration?.effectiveTransport === 'http'
+
     cmdCtx.commands.register({
       name: 'antigravity',
-      description: 'Manage Google Antigravity CLI status and sign-in (/antigravity status|login|logout)',
-      input: { hint: 'status | login | logout' },
+      description: 'Manage Google Antigravity status, OAuth sign-in, and models (/antigravity status|login|models|logout)',
+      input: { hint: 'status | login [callback-url | --refresh-token <token>] | models | logout' },
       handler: async ({ rawInput }) => {
-        const sub = rawInput.trim().toLowerCase() || 'status'
+        const trimmed = rawInput.trim()
+        const spaceIdx = trimmed.search(/\s/)
+        const sub = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase() || 'status'
+        const arg = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim()
+
         if (sub === 'status') {
           const spec = tryResolveAntigravityPlatform()
           const bin = findAntigravityBinary({ dshHome, explicitPath: config.binaryPath })
+          const storedHttp = loadStoredHttpCredentials(isolatedDir)
           const authed = hasStoredAntigravityCredentials(
             isolatedDir,
             config.appDataDir,
             config.authMethod,
             config.apiKeyEnv,
+            config.refreshToken,
+            config.refreshTokenEnv,
           )
+          const pending = loadPendingHttpOAuthSession(isolatedDir)
+          const modelCount = httpIntegration?.catalog.list().length
           const lines = [
             `Google Antigravity (${config.providerId})`,
-            `- Host platform: ${process.platform}/${process.arch}${spec === undefined && !bin ? ' (no native Antigravity CLI binary; use a connected macOS/Windows/Linux host)' : ''}`,
+            `- Host platform: ${process.platform}/${process.arch}`,
+            `- Transport: ${isHttpMode ? 'http (pure-JS direct Cloud Code HTTPS — no binary required)' : 'acp (native Antigravity CLI)'}`,
             `- Auth method: ${config.authMethod}`,
-            `- CLI binary: ${bin ?? `not installed (autoDownload=${String(config.autoDownload)})`}`,
-            `- Isolated GEMINI_HOME: ${isolatedDir}`,
-            `- Credentials: ${authed ? 'signed in' : 'not signed in'}`,
-            ...(!authed && (spec !== undefined || bin !== undefined)
-              ? ['', 'Run `/antigravity login` to sign in with Google.']
+            ...(!isHttpMode
+              ? [`- CLI binary: ${bin ?? (spec ? `not installed (autoDownload=${String(config.autoDownload)})` : 'unavailable on this platform')}`]
               : []),
+            ...(storedHttp?.email ? [`- Google account: ${storedHttp.email}`] : []),
+            ...(storedHttp?.projectId ? [`- Cloud Code project: ${storedHttp.projectId}`] : []),
+            ...(storedHttp?.planType ? [`- Plan tier: ${storedHttp.planType}`] : []),
+            ...(modelCount !== undefined ? [`- Advertised models: ${modelCount}`] : []),
+            `- Isolated dir: ${isolatedDir}`,
+            `- Credentials: ${authed ? 'signed in' : pending ? 'awaiting OAuth callback' : 'not signed in'}`,
+            ...(!authed
+              ? [
+                  '',
+                  isHttpMode
+                    ? 'Run `/antigravity login` to get a Google sign-in link, or `/antigravity login --refresh-token <token>` to sign in directly.'
+                    : 'Run `/antigravity login` to sign in with Google.',
+                ]
+              : isHttpMode
+                ? ['', 'Run `/antigravity models` to refresh live account models & quota.']
+                : []),
           ]
           return { kind: 'success', text: lines.join('\n') }
         }
 
         if (sub === 'logout') {
+          httpIntegration?.authManager.clearCredentials()
           clearStoredAntigravityCredentials(isolatedDir, config.appDataDir)
           return {
             kind: 'success',
@@ -756,7 +859,118 @@ export function registerAntigravitySlashCommand(
           }
         }
 
+        if (sub === 'models') {
+          if (!httpIntegration) {
+            return { kind: 'error', text: 'Model catalog service is not initialized.' }
+          }
+          if (isHttpMode || httpIntegration.authManager.hasCredentials()) {
+            try {
+              const quotaByModel = await httpIntegration.refreshModels()
+              const models = httpIntegration.catalog.list()
+              const lines = [
+                `Google Antigravity available models (${models.length}):`,
+                ...models.map((m) => {
+                  const q = quotaByModel[m.id]
+                  const pct =
+                    typeof q?.remainingFraction === 'number'
+                      ? ` [quota: ${Math.round(q.remainingFraction * 100)}%]`
+                      : ''
+                  return `- ${m.id} (${m.name})${pct}`
+                }),
+              ]
+              return { kind: 'success', text: lines.join('\n') }
+            } catch (error) {
+              return {
+                kind: 'error',
+                text: `Failed to refresh Antigravity models: ${error instanceof Error ? error.message : String(error)}`,
+              }
+            }
+          }
+          const models = httpIntegration.catalog.list()
+          return {
+            kind: 'success',
+            text: [
+              `Antigravity models (${models.length}):`,
+              ...models.map((m) => `- ${m.id} (${m.name})`),
+            ].join('\n'),
+          }
+        }
+
         if (sub === 'login') {
+          // 1. Direct refresh_token login (works in both HTTP and ACP modes)
+          const refreshMatch = /^(?:--refresh-token|-r)\s+(.+)$/i.exec(arg)
+          if (refreshMatch && httpIntegration) {
+            try {
+              const resolved = await httpIntegration.authManager.loginWithRefreshToken(refreshMatch[1]!)
+              await httpIntegration.refreshModels().catch(() => {})
+              const models = httpIntegration.catalog.list()
+              return {
+                kind: 'success',
+                text: formatHttpLoginSuccess(
+                  resolved,
+                  models.length,
+                  models.map((m) => m.id),
+                ),
+              }
+            } catch (error) {
+              return {
+                kind: 'error',
+                text: `Antigravity refresh_token login failed: ${error instanceof Error ? error.message : String(error)}`,
+              }
+            }
+          }
+
+          // 2. Pure-JS HTTPS OAuth flow (default on openharmony/mobile or transport='http',
+          //    or when completing a pending HTTP OAuth callback with a pasted URL/code)
+          if (httpIntegration && (isHttpMode || arg.length > 0)) {
+            if (arg.length > 0) {
+              try {
+                const resolved = await httpIntegration.authManager.completeLoginFromInput(arg)
+                await httpIntegration.refreshModels().catch(() => {})
+                const models = httpIntegration.catalog.list()
+                return {
+                  kind: 'success',
+                  text: formatHttpLoginSuccess(
+                    resolved,
+                    models.length,
+                    models.map((m) => m.id),
+                  ),
+                }
+              } catch (error) {
+                return {
+                  kind: 'error',
+                  text: `Antigravity OAuth callback failed: ${error instanceof Error ? error.message : String(error)}`,
+                }
+              }
+            }
+
+            try {
+              const flow = await httpIntegration.authManager.startLogin(async () => {
+                await httpIntegration.refreshModels().catch(() => {})
+              })
+              const lines = [
+                'Google Antigravity 纯 JS OAuth 登录（无需 CLI 二进制）：',
+                '',
+                '1. 在浏览器中打开下方链接并完成 Google 登录授权：',
+                flow.authUrl,
+                '',
+                flow.loopbackListening
+                  ? '2. 本机已开启 http://localhost:8085/callback 自动监听：如浏览器跳转后显示「登录成功」，即可直接使用；若手机浏览器提示无法打开 localhost，请复制地址栏完整的 http://localhost:8085/callback?code=... 链接并发送：'
+                  : '2. 授权后浏览器会跳转到 http://localhost:8085/callback?code=...（页面打不开属于正常现象），请复制地址栏完整链接并发送：',
+                '/antigravity login <粘贴回调链接或授权码>',
+                '',
+                '（如已有 Antigravity refresh_token，也可直接发送：/antigravity login --refresh-token <token>）',
+              ]
+              return { kind: 'success', text: lines.join('\n') }
+            } catch (error) {
+              return {
+                kind: 'error',
+                text: `Failed to start Antigravity OAuth login: ${error instanceof Error ? error.message : String(error)}`,
+              }
+            }
+          }
+
+          // 3. Native CLI ACP login flow (macOS / Windows / Linux)
           try {
             let bin = findAntigravityBinary({ dshHome, explicitPath: config.binaryPath })
             if (!bin) {
@@ -795,6 +1009,8 @@ export function registerAntigravitySlashCommand(
               config.appDataDir,
               config.authMethod,
               config.apiKeyEnv,
+              config.refreshToken,
+              config.refreshTokenEnv,
             )
             return {
               kind: 'success',
@@ -812,7 +1028,7 @@ export function registerAntigravitySlashCommand(
 
         return {
           kind: 'error',
-          text: `Unknown subcommand "${sub}". Usage: /antigravity [status|login|logout]`,
+          text: `Unknown subcommand "${sub}". Usage: /antigravity [status|login|models|logout]`,
         }
       },
     })

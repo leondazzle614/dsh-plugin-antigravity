@@ -1,10 +1,25 @@
 # dsh-plugin-antigravity
 
-DeepSeek Harness (`dsh`) plugin that integrates Google Antigravity (`antigravity acp` / `agy acp`) natively using **T3 Code's architecture**: non-destructive per-turn dynamic routing (`路由分流`) + official `antigravity acp` stdio JSON-RPC subprocess + `LlmAdapter` model catalog.
+DeepSeek Harness (`dsh`) plugin that integrates Google Antigravity natively across **both desktop and HarmonyOS / mobile**:
 
-**Verified compatibility**: Pure JS npm package (zero install scripts, zero native addons, <120 KB tarball) compatible with DSH `>=0.2.2-rc.1 <0.3.0` — tested end-to-end on `0.2.2-rc.1`, `0.2.2-rc.5` (Desktop stable), `0.2.3-alpha.3`, and `0.2.3-alpha.4` across Linux, macOS, and Windows.
+- **Desktop / Server (`linux`, `darwin`, `win32`)**: Non-destructive per-turn dynamic routing (`AntigravityAgentRouter`) + official `antigravity acp` stdio JSON-RPC subprocess + `LlmAdapter` model catalog.
+- **HarmonyOS DSH Go (`openharmony / arm64`) & Mobile (`transport: 'auto'` or `'http'`)**: Automatically switches to **100% pure-JS direct Google Antigravity Cloud Code HTTPS mode** (zero native CLI binary required!) running natively inside DSH's pure-JS `agent-loop` with Google OAuth PKCE login, auto token refresh, live `v1internal:fetchAvailableModels` discovery, streaming reasoning + `thoughtSignature` replay, tool calling, and multimodal image inputs.
 
-> **DSH Go (HarmonyOS / mobile) note**: The package itself is 100% pure JS and installs cleanly from npm registry onto `>=0.2.2-rc.1` hosts without running any install scripts. However, Google Antigravity CLI (`antigravity acp`) only ships native binaries for Linux, macOS, and Windows (no HarmonyOS/mobile binary). On DSH Go, install and run `dsh-plugin-antigravity` on a connected PC/Mac/Linux host to use Antigravity models seamlessly from the phone app.
+**Verified compatibility**: 100% pure JS npm package (zero install scripts, zero native addons, ~130 KB tarball) compatible with DSH `>=0.2.2-rc.1 <0.3.0` — tested end-to-end on `0.2.2-rc.1`, `0.2.2-rc.5` (Desktop stable), `0.2.3-alpha.3`, and `0.2.3-alpha.4`.
+
+## HarmonyOS / DSH Go Quick Start (Zero Binary, Standalone Phone)
+
+On `openharmony/arm64` (DSH Go 本机引擎), `transport: 'auto'` automatically activates pure-JS Cloud Code HTTPS mode — no `antigravity` CLI binary is needed in `$DSH_HOME/tools/`:
+
+1. Send **`/antigravity login`** in chat to get a Google OAuth authorization link (the plugin also best-effort listens on `http://localhost:8085/callback`).
+2. Sign in with Google in your browser:
+   - If the local callback succeeds automatically, you're signed in immediately.
+   - If the browser cannot reach `localhost:8085`, copy the redirected address bar URL (`http://localhost:8085/callback?code=...&state=...`) and send:
+     ```
+     /antigravity login <paste-callback-url-or-code>
+     ```
+   - *(Alternative)* If you already have an Antigravity `refresh_token`, send `/antigravity login --refresh-token <token>`.
+3. Send **`/antigravity models`** to refresh your account's live model list and quota, then select an Antigravity model (badged `HTTPS`) in DSH Go!
 
 ## Architecture
 
@@ -69,16 +84,22 @@ Available options under `config` for `id: antigravity-agent-router` in a profile
 | `providerId` | `'antigravity'` | Provider route ID registered with `ctx.llm` |
 | `displayName` | `'Antigravity'` | Display name shown in DSH selectors |
 | `instanceId` | `'default'` | Hashed for isolated `GEMINI_HOME` under `$DSH_HOME` |
-| `binaryPath` | unset | Explicit path to `antigravity` / `agy` executable |
+| `transport` | `'auto'` | `'auto'` (ACP on desktop, pure-JS HTTPS on `openharmony`/mobile), `'acp'`, or `'http'` |
+| `binaryPath` | unset | Explicit path to `antigravity` / `agy` executable (ACP mode) |
 | `geminiDir` | unset | Explicit `GEMINI_HOME` directory override |
 | `appDataDir` | `'antigravity'` | Passed to `antigravity acp --app-data-dir` |
-| `autoDownload` | `true` | Auto-download official Antigravity CLI when missing |
+| `autoDownload` | `true` | Auto-download official Antigravity CLI when missing (ACP mode) |
 | `linkUserSkills` | `true` | Symlink `~/.gemini` `skills`, `AGENTS.md`, `GEMINI.md`, `config/mcp_config.json` |
 | `authMethod` | `'oauth-personal'` | `'oauth-personal' \| 'oauth-business' \| 'gemini-api-key' \| 'agent-platform'` |
 | `apiKeyEnv` | unset | Env var holding `GEMINI_API_KEY` when `authMethod: 'gemini-api-key'` |
+| `cloudCodeBaseUrls` | unset | Optional override for Cloud Code HTTPS endpoints in pure-JS `http` mode |
+| `userAgentVersion` | `'2.23.0'` | Optional User-Agent version for pure-JS Cloud Code HTTPS mode |
+| `refreshToken` | unset | Optional Google Antigravity `refresh_token` for non-interactive pure-JS HTTPS login |
+| `refreshTokenEnv` | `'ANTIGRAVITY_REFRESH_TOKEN'` | Env var containing `refresh_token` for pure-JS HTTPS mode |
+| `projectId` | unset | Optional explicit Google Cloud Code project ID override |
 | `disableTelemetry` | `true` | Pass `--disable-telemetry` to `antigravity acp` |
-| `defaultModel` | `'gemini-4-hydrogen'` | Initial default model before live ACP discovery |
-| `systemPromptAppend` | unset | Extra prompt text appended via ACP `_meta.antigravity.systemPrompt.append` |
+| `defaultModel` | `'gemini-4-hydrogen'` | Initial default model before live discovery |
+| `systemPromptAppend` | unset | Extra prompt text appended to ACP or HTTPS requests |
 
 ## Development
 

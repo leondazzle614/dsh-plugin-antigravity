@@ -49,10 +49,37 @@ cd /home/leon/.t3/projects/sub2api
 tar --exclude='dsh-plugin-antigravity/node_modules' \
     --exclude='dsh-plugin-antigravity/.git' \
     --exclude='dsh-plugin-antigravity/*.tgz' \
-    -czf dsh-plugin-antigravity-0.2.0.tar.gz \
+    -czf dsh-plugin-antigravity-0.2.1.tar.gz \
     dsh-plugin-antigravity
-sha256sum dsh-plugin-antigravity-0.2.0.tar.gz > dsh-plugin-antigravity-0.2.0.tar.gz.sha256
+sha256sum dsh-plugin-antigravity-0.2.1.tar.gz > dsh-plugin-antigravity-0.2.1.tar.gz.sha256
 ```
+
+### 2.5 无需 npm 账号：自建零依赖 npm Registry（支持 DSH Go / 桌面端 / CLI）
+
+如果无法注册 `npmjs.org` 账号，但目标端（例如鸿蒙 DSH Go 本机引擎或内网机器）要求通过 **npm registry** 安装纯 JS 包，可以直接使用仓库内置的零依赖自建只读 registry 服务：
+
+```bash
+cd /home/leon/.t3/projects/sub2api/dsh-plugin-antigravity
+node scripts/npm-registry-server.mjs --host 0.0.0.0 --port 4873
+```
+
+服务启动后会自动打印本机、局域网与热点地址（默认端口 `4873`）：
+- **本机**：`http://127.0.0.1:4873/`
+- **局域网 / 热点**：`http://<你的局域网IP>:4873/`
+- **公网 HTTPS（可选）**：如通过 Nginx / Caddy / Cloudflare Tunnel 挂载到自有域名，可配合 `--public-url https://<DOMAIN>/npm --base-path /npm` 使用；服务也会自动识别 `X-Forwarded-Proto` / `X-Forwarded-Host` / `X-Forwarded-Prefix` 请求头。
+
+工作原理：
+1. 对 `dsh-plugin-antigravity` 直接返回标准 npm packument、版本清单与 `.tgz` 下载（含 SHA-1 / SHA-512 完整性校验，支持 `/-/ping` 与 `/-/v1/search`）。
+2. 对运行时纯 JS 依赖（`@agentclientprotocol/sdk`、`zod` 等）自动代理至 `https://registry.npmmirror.com`（失败回退 `https://registry.npmjs.org`），并将依赖 `dist.tarball` 重写为同源地址 + 内存缓存。
+
+使用自定义 registry 安装示例：
+
+```bash
+dsh plugin --profile headless add dsh-plugin-antigravity --registry=http://<你的IP>:4873/
+dsh plugin --profile web add dsh-plugin-antigravity --registry=http://<你的IP>:4873/
+```
+
+> **提示（鸿蒙 DSH Go）**：在 DSH Go 的「第三方插件 / 自定义安装源」中填入自定义 registry 地址与包名 `dsh-plugin-antigravity`（版本 `0.2.1`）即可走注册表纯 JS 安装。需要运行原生 `antigravity acp` 时，请将插件安装到已连接的 macOS / Windows / Linux 电脑主机上。
 
 ---
 

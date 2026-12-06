@@ -15,6 +15,7 @@ import type {
   SessionConfigSelectOption,
   SessionConfigSelectOptions,
 } from '@agentclientprotocol/sdk'
+import type { AntigravityHttpClient } from './http-client.js'
 import {
   DEFAULT_ANTIGRAVITY_MODELS,
   type AntigravityModelDescriptor,
@@ -121,8 +122,11 @@ export class AntigravityModelCatalog {
   private thoughtConfigId = 'thought_level'
   private snapshotKey = ''
 
-  constructor(defaultModelId?: string) {
-    for (const model of DEFAULT_ANTIGRAVITY_MODELS) {
+  constructor(
+    defaultModelId?: string,
+    seedModels: readonly AntigravityModelDescriptor[] = DEFAULT_ANTIGRAVITY_MODELS,
+  ) {
+    for (const model of seedModels) {
       this.models.set(model.id, model)
     }
     if (defaultModelId && !this.models.has(defaultModelId)) {
@@ -229,22 +233,78 @@ export class AntigravityModelCatalog {
     return true
   }
 
+  /**
+   * Replace or merge catalog entries from pure-JS HTTPS `fetchAvailableModels` discovery.
+   * Returns true if the visible catalog changed so callers can emit `llm/models-updated`.
+   */
+  updateFromDescriptors(discovered: readonly AntigravityModelDescriptor[]): boolean {
+    if (discovered.length === 0) return false
+    const next = new Map<string, AntigravityModelDescriptor>()
+    for (const item of discovered) {
+      const prev = this.models.get(item.id)
+      next.set(item.id, {
+        id: item.id,
+        name: item.name || prev?.name || item.id,
+        ...(item.description
+          ? { description: item.description }
+          : prev?.description
+            ? { description: prev.description }
+            : {}),
+        contextWindow: item.contextWindow ?? prev?.contextWindow ?? 1_000_000,
+        ...(item.defaultMaxTokens !== undefined
+          ? { defaultMaxTokens: item.defaultMaxTokens }
+          : prev?.defaultMaxTokens !== undefined
+            ? { defaultMaxTokens: prev.defaultMaxTokens }
+            : {}),
+        supportsImages: item.supportsImages ?? prev?.supportsImages ?? true,
+        efforts: item.efforts,
+        ...(item.defaultEffort !== undefined ? { defaultEffort: item.defaultEffort } : {}),
+      })
+    }
+    this.models = next
+    const nextKey = this.computeSnapshotKey()
+    if (nextKey === this.snapshotKey) return false
+    this.snapshotKey = nextKey
+    return true
+  }
+
   private computeSnapshotKey(): string {
     return JSON.stringify([...this.models.values()])
   }
 }
 
+export interface AntigravityLlmAdapterOptions {
+  readonly effectiveTransport?: 'acp' | 'http'
+  readonly httpClient?: AntigravityHttpClient
+  readonly hasHttpCredentials?: () => boolean
+  readonly triggerModelRefresh?: () => void
+}
+
 /**
  * Exposes `antigravity` models and reasoning/thought efforts to DSH's `LlmRuntime`,
- * making them selectable in DSH Web UI, TUI `/model`, and `session.selectModel()`.
- * Actual turns execute through `AntigravityAgentRouter` + `antigravity acp`.
+ * making them selectable in DSH Web UI, Desktop, DSH Go (HarmonyOS), TUI `/model`,
+ * and `session.selectModel()`.
+ *
+ * - In `acp` mode (macOS/Windows/Linux): turns run through `AntigravityAgentRouter` + `antigravity acp`.
+ * - In `http` mode (automatic on HarmonyOS `openharmony/arm64` or `transport: 'http'`):
+ *   turns run directly through `stream()` via pure-JS Google Antigravity Cloud Code HTTPS API.
  */
 export class AntigravityLlmAdapter extends LlmAdapter {
+  private readonly effectiveTransport: 'acp' | 'http'
+  private readonly httpClient: AntigravityHttpClient | undefined
+  private readonly hasHttpCredentials: (() => boolean) | undefined
+  private readonly triggerModelRefresh: (() => void) | undefined
+
   constructor(
     private readonly config: Pick<AntigravityPluginConfig, 'providerId' | 'displayName'>,
     private readonly catalog: AntigravityModelCatalog,
+    options?: AntigravityLlmAdapterOptions,
   ) {
     super()
+    this.effectiveTransport = options?.effectiveTransport ?? 'acp'
+    this.httpClient = options?.httpClient
+    this.hasHttpCredentials = options?.hasHttpCredentials
+    this.triggerModelRefresh = options?.triggerModelRefresh
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -255,6 +315,14 @@ export class AntigravityLlmAdapter extends LlmAdapter {
   }
 
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
+    if (this.effectiveTransport === 'http' && this.hasHttpCredentials?.()) {
+      this.triggerModelRefresh?.()
+    }
+    const badge =
+      this.effectiveTransport === 'http'
+        ? ({ text: 'HTTPS', tone: 'success' } as const)
+        : ({ text: 'ACP', tone: 'info' } as const)
+
     return this.catalog.list().map((desc) => {
       const inputModalities: readonly ModelModality[] =
         desc.supportsImages !== false ? ['text', 'image'] : ['text']
@@ -264,10 +332,7 @@ export class AntigravityLlmAdapter extends LlmAdapter {
         name: desc.name,
         ...(desc.description ? { description: desc.description } : {}),
         inputModalities,
-        badge: {
-          text: 'ACP',
-          tone: 'info',
-        },
+        badge,
       }
     })
   }
@@ -315,6 +380,13 @@ export class AntigravityLlmAdapter extends LlmAdapter {
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     if (options.signal?.aborted) {
       throw new LlmError('Antigravity stream aborted', 'ABORTED')
+    }
+    if (
+      this.httpClient &&
+      (this.effectiveTransport === 'http' || this.hasHttpCredentials?.() === true)
+    ) {
+      yield* this.httpClient.stream(options)
+      return
     }
     throw new LlmError(
       `Provider "${options.provider}" uses Antigravity ACP sessions via AntigravityAgentRouter rather than stateless LlmRuntime.stream().` +
