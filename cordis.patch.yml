@@ -1,0 +1,14 @@
+# DSH Antigravity bundle patch: non-destructively attaches the Antigravity ACP
+# router and LLM provider alongside DSH's built-in agent-loop.
+# Core `agent-loop` stays enabled so disabling or failing to load this plugin
+# never breaks the host harness.
+
+- insert:
+    - id: antigravity-agent-router
+      name: 'dsh-plugin-antigravity'
+      config:
+        providerId: antigravity
+        displayName: Antigravity
+        autoDownload: true
+        linkUserSkills: true
+        authMethod: oauth-personal
