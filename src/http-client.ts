@@ -21,6 +21,7 @@ import {
   formatNetworkError,
   getForwardBaseUrls,
   getMetadataBaseUrls,
+  isPaidPlanType,
   type ResolvedHttpAuthContext,
 } from './http-auth.js'
 import { cleanAntigravityToolSchema } from './http-schema.js'
@@ -159,6 +160,7 @@ export interface V1InternalRequest {
   userAgent: string
   requestType: string
   model: string
+  enabledCreditTypes?: readonly string[]
   request: GeminiRequest
 }
 
@@ -664,7 +666,125 @@ function sanitizeThoughtSignaturesToDummy(request: GeminiRequest): boolean {
   return changed
 }
 
-function classifyHttpErrorCode(status: number, body: string): BuiltinLlmFailureCode {
+interface ParsedGoogleRpcError {
+  readonly message: string
+  readonly rpcStatus?: string
+  readonly reason?: string
+  readonly model?: string
+  readonly quotaResetDelay?: string
+  readonly retryDelayMs?: number
+  readonly isQuotaExhausted: boolean
+  readonly isModelCapacityExhausted: boolean
+}
+
+function parseDurationMs(raw?: string): number | undefined {
+  if (!raw) return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  // Support Go/Google duration strings like "0.5s", "200ms", "4m50s", "2h0m0s", "42s"
+  const pattern = /(\d+(?:\.\d+)?)(ms|s|m|h)/gi
+  let totalMs = 0
+  let matched = false
+  let m: RegExpExecArray | null
+  while ((m = pattern.exec(trimmed)) !== null) {
+    matched = true
+    const value = Number.parseFloat(m[1]!)
+    const unit = m[2]!.toLowerCase()
+    if (unit === 'ms') totalMs += value
+    else if (unit === 's') totalMs += value * 1000
+    else if (unit === 'm') totalMs += value * 60_000
+    else if (unit === 'h') totalMs += value * 3_600_000
+  }
+  return matched && Number.isFinite(totalMs) && totalMs > 0 ? Math.ceil(totalMs) : undefined
+}
+
+function parseRetryAfterHeaderMs(headers?: Headers): number | undefined {
+  const raw = headers?.get('retry-after')?.trim()
+  if (!raw) return undefined
+  const seconds = Number(raw)
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.ceil(seconds * 1000)
+  }
+  const dateMs = Date.parse(raw)
+  if (Number.isFinite(dateMs)) {
+    const diff = dateMs - Date.now()
+    return diff > 0 ? diff : undefined
+  }
+  return undefined
+}
+
+export function parseGoogleRpcError(body: string, status: number, headers?: Headers): ParsedGoogleRpcError {
+  let message = ''
+  let rpcStatus: string | undefined
+  let reason: string | undefined
+  let model: string | undefined
+  let quotaResetDelay: string | undefined
+  let retryDelayMs = parseRetryAfterHeaderMs(headers)
+
+  try {
+    const parsed = JSON.parse(body) as {
+      readonly error?: {
+        readonly message?: string
+        readonly status?: string
+        readonly details?: readonly Record<string, unknown>[]
+      }
+      readonly message?: string
+    }
+    message = parsed.error?.message || parsed.message || ''
+    rpcStatus = typeof parsed.error?.status === 'string' ? parsed.error.status : undefined
+    if (Array.isArray(parsed.error?.details)) {
+      for (const detail of parsed.error.details) {
+        if (!detail || typeof detail !== 'object') continue
+        if (typeof detail.reason === 'string' && !reason) {
+          reason = detail.reason
+        }
+        if (typeof detail.retryDelay === 'string') {
+          const ms = parseDurationMs(detail.retryDelay)
+          if (ms !== undefined && (retryDelayMs === undefined || ms < retryDelayMs)) {
+            retryDelayMs = ms
+          }
+        }
+        const meta = detail.metadata as Record<string, unknown> | undefined
+        if (meta && typeof meta === 'object') {
+          if (typeof meta.model === 'string' && !model) model = meta.model
+          if (typeof meta.quotaResetDelay === 'string' && !quotaResetDelay) {
+            quotaResetDelay = meta.quotaResetDelay
+            const ms = parseDurationMs(meta.quotaResetDelay)
+            if (ms !== undefined && retryDelayMs === undefined) {
+              retryDelayMs = ms
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Plain text error body
+  }
+
+  const lower = `${body} ${reason ?? ''}`.toLowerCase()
+  const isQuotaExhausted =
+    reason === 'QUOTA_EXHAUSTED' ||
+    lower.includes('quota_exhausted') ||
+    lower.includes('quota exhausted') ||
+    lower.includes('insufficient quota') ||
+    lower.includes('quota exceeded')
+  const isModelCapacityExhausted =
+    reason === 'MODEL_CAPACITY_EXHAUSTED' || lower.includes('model_capacity_exhausted')
+
+  return {
+    message: message || body.trim().slice(0, 400) || `HTTP ${status}`,
+    rpcStatus,
+    reason,
+    model,
+    quotaResetDelay,
+    retryDelayMs,
+    isQuotaExhausted,
+    isModelCapacityExhausted,
+  }
+}
+
+function classifyHttpErrorCode(status: number, body: string, parsed?: ParsedGoogleRpcError): BuiltinLlmFailureCode {
+  const info = parsed ?? parseGoogleRpcError(body, status)
   const lower = body.toLowerCase()
   if (status === 401 || status === 403) return 'AUTH'
   if (
@@ -675,11 +795,7 @@ function classifyHttpErrorCode(status: number, body: string): BuiltinLlmFailureC
   ) {
     return 'CONTEXT_WINDOW_EXCEEDED'
   }
-  if (
-    lower.includes('insufficient quota') ||
-    lower.includes('quota exceeded') ||
-    lower.includes('quota exhausted')
-  ) {
+  if (info.isQuotaExhausted) {
     return 'QUOTA'
   }
   if (status === 429 || lower.includes('resource_exhausted') || lower.includes('rate limit')) {
@@ -691,19 +807,40 @@ function classifyHttpErrorCode(status: number, body: string): BuiltinLlmFailureC
   return `HTTP_${status}`
 }
 
-function extractUpstreamErrorMessage(body: string, status: number): string {
-  try {
-    const parsed = JSON.parse(body) as {
-      readonly error?: { readonly message?: string; readonly status?: string }
-      readonly message?: string
+function extractUpstreamErrorMessage(
+  body: string,
+  status: number,
+  options?: { readonly parsed?: ParsedGoogleRpcError; readonly host?: string; readonly requestedModel?: string },
+): string {
+  const info = options?.parsed ?? parseGoogleRpcError(body, status)
+  const tags: string[] = []
+  if (info.reason) tags.push(info.reason)
+  else if (info.rpcStatus && status === 429) tags.push(info.rpcStatus)
+  if (info.model || options?.requestedModel) tags.push(`model=${info.model || options?.requestedModel}`)
+  if (info.quotaResetDelay) tags.push(`reset=${info.quotaResetDelay}`)
+  if (options?.host) tags.push(`host=${options.host}`)
+  const tagText = tags.length > 0 ? ` [${tags.join(', ')}]` : ''
+  const hint =
+    status === 429
+      ? ' — Run `/antigravity models` to check remaining quota per model or switch to another model with available quota.'
+      : ''
+  return `Antigravity HTTP ${status}${tagText}: ${info.message}${hint}`
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return
+  if (signal?.aborted) throw new LlmError('Antigravity HTTP request aborted', 'ABORTED')
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(new LlmError('Antigravity HTTP request aborted', 'ABORTED'))
     }
-    const msg = parsed.error?.message || parsed.message
-    if (msg) return `Antigravity HTTP ${status}: ${msg}`
-  } catch {
-    // Plain text error body
-  }
-  const snippet = body.trim().slice(0, 400)
-  return snippet ? `Antigravity HTTP ${status}: ${snippet}` : `Antigravity HTTP ${status}`
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 function isSignatureErrorBody(body: string): boolean {
@@ -1246,17 +1383,22 @@ export class AntigravityHttpClient {
       this.deps.resolveAttachments?.(),
       true,
     )
-    const baseUrls = getForwardBaseUrls(this.deps.config.cloudCodeBaseUrls)
+    const baseUrls = getForwardBaseUrls(this.deps.config.cloudCodeBaseUrls, auth.planType)
+    const paidAccount = isPaidPlanType(auth.planType)
     let retriedAuth = false
     let retriedSignature = false
+    let retriedCreditsOverage = false
+    let transientRetries = 0
+    const MAX_TRANSIENT_RETRIES = 2
 
-    const makeBody = (): string => {
+    const makeBody = (useCreditsOverage = false): string => {
       const envelope: V1InternalRequest = {
         project: auth.projectId,
         requestId: `agent-${randomUUID()}`,
         userAgent: 'antigravity',
         requestType: 'agent',
         model: options.model.replace(/^models\//, ''),
+        ...(useCreditsOverage ? { enabledCreditTypes: ['GOOGLE_ONE_AI'] } : {}),
         request: innerRequest,
       }
       return JSON.stringify(envelope)
@@ -1267,6 +1409,12 @@ export class AntigravityHttpClient {
     for (let urlIdx = 0; urlIdx < baseUrls.length; urlIdx++) {
       const baseUrl = baseUrls[urlIdx]!
       const url = `${baseUrl}/v1internal:streamGenerateContent?alt=sse`
+      let hostLabel = baseUrl
+      try {
+        hostLabel = new URL(baseUrl).host
+      } catch {
+        // keep raw baseUrl
+      }
 
       let res: Response
       try {
@@ -1277,7 +1425,7 @@ export class AntigravityHttpClient {
             authorization: `Bearer ${auth.accessToken}`,
             'user-agent': this.userAgent,
           },
-          body: makeBody(),
+          body: makeBody(retriedCreditsOverage),
           signal: options.signal,
         })
       } catch (error) {
@@ -1299,6 +1447,7 @@ export class AntigravityHttpClient {
       }
 
       const body = await res.text().catch(() => '')
+      const parsedErr = parseGoogleRpcError(body, res.status, res.headers)
 
       // 401 Unauthorized -> force refresh OAuth token once and retry on same endpoint
       if (res.status === 401 && !retriedAuth) {
@@ -1329,10 +1478,47 @@ export class AntigravityHttpClient {
         continue
       }
 
+      // Paid Pro/Ultra accounts:
+      // 1) On explicit QUOTA_EXHAUSTED, immediately try Google One AI Credits overage once.
+      // 2) On bare 429, fail over to the alternate endpoint first (avoid burning credits on
+      //    URL-level throttling); only try credits overage after the last endpoint also returns 429.
+      if (
+        res.status === 429 &&
+        paidAccount &&
+        !retriedCreditsOverage &&
+        (parsedErr.isQuotaExhausted || urlIdx === baseUrls.length - 1)
+      ) {
+        retriedCreditsOverage = true
+        urlIdx -= 1
+        continue
+      }
+
+      // Transient short-delay 429 or 503 MODEL_CAPACITY_EXHAUSTED: brief backoff & retry on same endpoint
+      const isShortDelayRetryable =
+        (res.status === 503 && parsedErr.isModelCapacityExhausted) ||
+        (res.status === 429 &&
+          !parsedErr.isQuotaExhausted &&
+          (parsedErr.retryDelayMs === undefined || parsedErr.retryDelayMs <= 8_000))
+
+      if (isShortDelayRetryable && urlIdx === baseUrls.length - 1 && transientRetries < MAX_TRANSIENT_RETRIES) {
+        transientRetries += 1
+        const waitMs = Math.min(Math.max(parsedErr.retryDelayMs ?? transientRetries * 1500, 1000), 8_000)
+        await sleepWithAbort(waitMs, options.signal)
+        urlIdx -= 1
+        continue
+      }
+
       lastFailure = new LlmError(
-        extractUpstreamErrorMessage(body, res.status),
-        classifyHttpErrorCode(res.status, body),
-        { status: res.status },
+        extractUpstreamErrorMessage(body, res.status, {
+          parsed: parsedErr,
+          host: hostLabel,
+          requestedModel: options.model,
+        }),
+        classifyHttpErrorCode(res.status, body, parsedErr),
+        {
+          status: res.status,
+          ...(parsedErr.retryDelayMs !== undefined ? { providerRetryAfterMs: parsedErr.retryDelayMs } : {}),
+        },
       )
 
       if (shouldFallbackEndpoint(res.status) && urlIdx < baseUrls.length - 1) {

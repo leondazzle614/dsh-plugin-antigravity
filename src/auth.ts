@@ -866,16 +866,25 @@ export function registerAntigravitySlashCommand(
           if (isHttpMode || httpIntegration.authManager.hasCredentials()) {
             try {
               const quotaByModel = await httpIntegration.refreshModels()
-              const models = httpIntegration.catalog.list()
+              const storedHttp = loadStoredHttpCredentials(isolatedDir)
+              const models = [...httpIntegration.catalog.list()].sort((a, b) => {
+                const qa = quotaByModel[a.id]?.remainingFraction ?? -1
+                const qb = quotaByModel[b.id]?.remainingFraction ?? -1
+                return qb - qa
+              })
               const lines = [
-                `Google Antigravity available models (${models.length}):`,
+                `Google Antigravity available models (${models.length}${storedHttp?.planType ? `, plan: ${storedHttp.planType}` : ''}):`,
                 ...models.map((m) => {
                   const q = quotaByModel[m.id]
-                  const pct =
-                    typeof q?.remainingFraction === 'number'
-                      ? ` [quota: ${Math.round(q.remainingFraction * 100)}%]`
-                      : ''
-                  return `- ${m.id} (${m.name})${pct}`
+                  const parts: string[] = []
+                  if (typeof q?.remainingFraction === 'number') {
+                    parts.push(`quota: ${Math.round(q.remainingFraction * 100)}%`)
+                  }
+                  if (q?.resetTime) {
+                    parts.push(`reset: ${q.resetTime}`)
+                  }
+                  const suffix = parts.length > 0 ? ` [${parts.join(', ')}]` : ''
+                  return `- ${m.id} (${m.name})${suffix}`
                 }),
               ]
               return { kind: 'success', text: lines.join('\n') }

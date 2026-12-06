@@ -112,11 +112,22 @@ export function getMetadataBaseUrls(override?: readonly string[]): readonly stri
   return [ANTIGRAVITY_PROD_BASE_URL, ANTIGRAVITY_DAILY_BASE_URL]
 }
 
-export function getForwardBaseUrls(override?: readonly string[]): readonly string[] {
+export function isPaidPlanType(planType?: string): boolean {
+  const lower = (planType ?? '').trim().toLowerCase()
+  if (lower === 'pro' || lower === 'ultra') return true
+  return (lower.startsWith('g1-pro-') || lower.startsWith('g1-ultra-')) && lower.endsWith('-tier')
+}
+
+export function getForwardBaseUrls(override?: readonly string[], planType?: string): readonly string[] {
   if (override && override.length > 0) {
     return override.map((url) => url.replace(/\/+$/, ''))
   }
-  return [ANTIGRAVITY_DAILY_BASE_URL, ANTIGRAVITY_PROD_BASE_URL]
+  // Matches sub2api resolveAntigravityForwardBaseURL: paid accounts (Pro/Ultra) prefer daily first;
+  // Free accounts prefer prod first to avoid daily-endpoint 401/429 rejections.
+  if (isPaidPlanType(planType)) {
+    return [ANTIGRAVITY_DAILY_BASE_URL, ANTIGRAVITY_PROD_BASE_URL]
+  }
+  return [ANTIGRAVITY_PROD_BASE_URL, ANTIGRAVITY_DAILY_BASE_URL]
 }
 
 export function mapTierIdToPlanType(tierId?: string): string {
