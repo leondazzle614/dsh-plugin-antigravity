@@ -245,11 +245,7 @@ export class AntigravityModelCatalog {
       next.set(item.id, {
         id: item.id,
         name: item.name || prev?.name || item.id,
-        ...(item.description
-          ? { description: item.description }
-          : prev?.description
-            ? { description: prev.description }
-            : {}),
+        ...(item.description ? { description: item.description } : {}),
         contextWindow: item.contextWindow ?? prev?.contextWindow ?? 1_000_000,
         ...(item.defaultMaxTokens !== undefined
           ? { defaultMaxTokens: item.defaultMaxTokens }

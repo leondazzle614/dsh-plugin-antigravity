@@ -800,8 +800,8 @@ export function registerAntigravitySlashCommand(
 
     cmdCtx.commands.register({
       name: 'antigravity',
-      description: 'Manage Google Antigravity status, OAuth sign-in, and models (/antigravity status|login|models|logout)',
-      input: { hint: 'status | login [callback-url | --refresh-token <token>] | models | logout' },
+      description: 'Manage Google Antigravity status, OAuth sign-in, models, and probe (/antigravity status|login|models|probe|logout)',
+      input: { hint: 'status | login [callback-url | --refresh-token <token>] | models | probe [model] | logout' },
       handler: async ({ rawInput }) => {
         const trimmed = rawInput.trim()
         const spaceIdx = trimmed.search(/\s/)
@@ -856,6 +856,39 @@ export function registerAntigravitySlashCommand(
           return {
             kind: 'success',
             text: `Cleared Antigravity credentials in ${isolatedDir}.`,
+          }
+        }
+
+        if (sub === 'probe') {
+          if (!httpIntegration) {
+            return { kind: 'error', text: 'HTTP transport integration is not initialized.' }
+          }
+          await httpIntegration.refreshModels().catch(() => {})
+          const targetModel = arg.trim() || httpIntegration.catalog.list()[0]?.id || config.defaultModel
+          try {
+            const report = await httpIntegration.httpClient.probeEndpoints(targetModel)
+            const modelHeader =
+              report.requestedModel !== report.model
+                ? `${report.requestedModel} -> ${report.model}`
+                : report.model
+            const lines = [
+              `Google Antigravity HTTP Probe (${modelHeader}):`,
+              ...(report.email ? [`- Account: ${report.email}`] : []),
+              `- Plan: ${report.planType ?? 'unknown'}`,
+              `- Project: ${report.projectId}`,
+              `- User-Agent: ${report.userAgent}`,
+              '',
+              ...report.results.map((r) => {
+                const tag = r.usedCreditsOverage ? ' [+GOOGLE_ONE_AI credits]' : ''
+                return `- ${r.endpoint}${tag} -> HTTP ${r.status} (${r.ok ? 'OK' : 'FAIL'}): ${r.preview}`
+              }),
+            ]
+            return { kind: report.results.some((r) => r.ok) ? 'success' : 'error', text: lines.join('\n') }
+          } catch (error) {
+            return {
+              kind: 'error',
+              text: `Antigravity probe failed: ${error instanceof Error ? error.message : String(error)}`,
+            }
           }
         }
 
@@ -1048,7 +1081,7 @@ export function registerAntigravitySlashCommand(
 
         return {
           kind: 'error',
-          text: `Unknown subcommand "${sub}". Usage: /antigravity [status|login|models|logout]`,
+          text: `Unknown subcommand "${sub}". Usage: /antigravity [status|login|models|probe|logout]`,
         }
       },
     })

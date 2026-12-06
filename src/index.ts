@@ -24,6 +24,7 @@ import {
 import {
   AntigravityHttpClient,
   buildGeminiInnerRequest,
+  hasFixedTierVariant,
   parseAntigravitySseToStreamChunks,
   type AvailableModelQuota,
 } from './http-client.js'
@@ -253,6 +254,7 @@ export {
   clearStoredHttpCredentials,
   ensureAntigravityBinary,
   findAntigravityBinary,
+  hasFixedTierVariant,
   installAntigravityBinary,
   loadStoredHttpCredentials,
   parseAntigravitySseToStreamChunks,

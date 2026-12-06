@@ -133,13 +133,7 @@ export const DEFAULT_HTTP_ANTIGRAVITY_MODELS: readonly AntigravityModelDescripto
     description: 'Antigravity Cloud Code high-reasoning Gemini model (pure-JS HTTPS)',
     contextWindow: 1_000_000,
     supportsImages: true,
-    efforts: [
-      { id: 'low' as ReasoningEffortId, name: 'Low' },
-      { id: 'medium' as ReasoningEffortId, name: 'Medium' },
-      { id: 'high' as ReasoningEffortId, name: 'High' },
-      { id: 'xhigh' as ReasoningEffortId, name: 'XHigh' },
-    ],
-    defaultEffort: 'high' as ReasoningEffortId,
+    efforts: [],
   },
   {
     id: 'gemini-3-flash',

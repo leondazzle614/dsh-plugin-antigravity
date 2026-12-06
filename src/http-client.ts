@@ -20,7 +20,6 @@ import {
   buildAntigravityUserAgent,
   formatNetworkError,
   getForwardBaseUrls,
-  getMetadataBaseUrls,
   isPaidPlanType,
   type ResolvedHttpAuthContext,
 } from './http-auth.js'
@@ -227,6 +226,32 @@ export function isClaudeFamilyModel(modelId: string): boolean {
   return modelId.trim().toLowerCase().startsWith('claude-')
 }
 
+/**
+ * Returns true when a model ID or display name already encodes a fixed thinking/reasoning tier
+ * (e.g. `gemini-3.1-pro-high`, `gemini-4-hydrogen-xhigh`, `claude-opus-5-5-low`,
+ * or displayName `"Gemini 4 Hydrogen (XHigh)"`), meaning no secondary effort picker should be shown
+ * and upstream expects the model's native tier without an overriding thinkingLevel/budget.
+ */
+export function hasFixedTierVariant(modelId: string, displayName?: string): boolean {
+  const id = modelId.trim().toLowerCase().replace(/^models\//, '')
+  if (/(?:^|[-_])(minimal|low|medium|high|xhigh|extra-high|max)$/.test(id)) {
+    return true
+  }
+  if (
+    displayName &&
+    /\((?:minimal|low|medium|high|xhigh|extra\s*high|max)\)\s*$/i.test(displayName.trim())
+  ) {
+    return true
+  }
+  return false
+}
+
+export interface DiscoveredModelCapabilities {
+  readonly supportsThinking?: boolean
+  readonly fixedTier?: boolean
+  readonly thinkingBudget?: number
+}
+
 export function generateStableSessionId(contents: readonly GeminiContent[], explicitSessionId?: string): string {
   const seed =
     explicitSessionId?.trim() ||
@@ -333,23 +358,31 @@ function buildThinkingConfig(
   reasoningEffort: string | undefined,
   strippedThinking: boolean,
   maxOutputTokens: number,
+  capabilities?: DiscoveredModelCapabilities,
 ): { readonly thinkingConfig?: GeminiThinkingConfig; readonly adjustedMaxTokens: number } {
-  if (strippedThinking) {
+  if (strippedThinking || capabilities?.supportsThinking === false) {
     return { thinkingConfig: undefined, adjustedMaxTokens: maxOutputTokens }
   }
 
   const normalizedModel = model.trim().toLowerCase().replace(/^models\//, '')
   const effort = reasoningEffort?.trim().toLowerCase()
+  const isFixedTier = Boolean(capabilities?.fixedTier || hasFixedTierVariant(normalizedModel))
+
+  // Flash Lite models do not enable thinking unless explicitly advertised by fetchAvailableModels
+  if (normalizedModel.includes('flash-lite') && capabilities?.supportsThinking !== true) {
+    return { thinkingConfig: undefined, adjustedMaxTokens: maxOutputTokens }
+  }
 
   // Carbon uses thinkingLevel rather than token budgets
   const isBareCarbon = normalizedModel === 'gemini-4-carbon'
   const isTieredCarbon =
     normalizedModel === 'gemini-4-carbon-low' ||
     normalizedModel === 'gemini-4-carbon-medium' ||
-    normalizedModel === 'gemini-4-carbon-high'
+    normalizedModel === 'gemini-4-carbon-high' ||
+    normalizedModel === 'gemini-4-carbon-xhigh'
   if (isBareCarbon || isTieredCarbon) {
     const cfg: GeminiThinkingConfig = { includeThoughts: true }
-    if (isBareCarbon && effort) {
+    if (isBareCarbon && !isFixedTier && effort) {
       if (effort === 'none' || effort === 'minimal' || effort === 'low') cfg.thinkingLevel = 'low'
       else if (effort === 'medium') cfg.thinkingLevel = 'medium'
       else if (effort === 'high' || effort === 'xhigh' || effort === 'max') cfg.thinkingLevel = 'high'
@@ -357,19 +390,15 @@ function buildThinkingConfig(
     return { thinkingConfig: cfg, adjustedMaxTokens: maxOutputTokens }
   }
 
-  // Gemini 3 / 4 reasoning models accept includeThoughts (+ thinkingLevel for bare Gemini 3/4 models)
+  // Gemini 3 / 4 reasoning models accept includeThoughts (+ thinkingLevel only for bare non-tiered models)
   const isGemini3Or4 =
     normalizedModel.startsWith('gemini-3') || normalizedModel.startsWith('gemini-4')
-  const isTieredSuffix =
-    normalizedModel.endsWith('-low') ||
-    normalizedModel.endsWith('-medium') ||
-    normalizedModel.endsWith('-high')
   if (isGemini3Or4) {
-    if (effort === 'none' || effort === 'off') {
+    if (!isFixedTier && (effort === 'none' || effort === 'off')) {
       return { thinkingConfig: undefined, adjustedMaxTokens: maxOutputTokens }
     }
     const cfg: GeminiThinkingConfig = { includeThoughts: true }
-    if (!isTieredSuffix && effort) {
+    if (!isFixedTier && effort) {
       if (effort === 'minimal' || effort === 'low') cfg.thinkingLevel = 'low'
       else if (effort === 'medium') cfg.thinkingLevel = 'medium'
       else if (effort === 'high' || effort === 'xhigh' || effort === 'max') cfg.thinkingLevel = 'high'
@@ -377,8 +406,9 @@ function buildThinkingConfig(
     return { thinkingConfig: cfg, adjustedMaxTokens: maxOutputTokens }
   }
 
-  // Budget-based thinking (Gemini 2.5 Pro/Flash-Thinking, Claude thinking/Sonnet 4.6/Opus 4.6+)
+  // Budget-based thinking (Gemini 2.5 Pro/Flash-Thinking, Claude thinking/Sonnet 4.6/Opus 4.6+/5.x)
   const supportsBudgetThinking =
+    capabilities?.supportsThinking === true ||
     normalizedModel.includes('thinking') ||
     normalizedModel.startsWith('gemini-2.5-pro') ||
     normalizedModel.startsWith('claude-opus-4-6') ||
@@ -388,8 +418,26 @@ function buildThinkingConfig(
     normalizedModel.startsWith('claude-opus-5') ||
     normalizedModel.startsWith('claude-sonnet-5')
 
-  if (!supportsBudgetThinking || effort === 'none' || effort === 'off') {
+  if (!supportsBudgetThinking || (!isFixedTier && (effort === 'none' || effort === 'off'))) {
     return { thinkingConfig: undefined, adjustedMaxTokens: maxOutputTokens }
+  }
+
+  // Fixed-tier Claude/budget models (e.g. claude-opus-5-5-low, claude-sonnet-5-5-high) already
+  // encode their tier in the model ID; use upstream's advertised thinkingBudget or dynamic (-1)
+  // rather than overriding a `-low` model with a high token budget.
+  if (isFixedTier) {
+    const budget =
+      typeof capabilities?.thinkingBudget === 'number' && capabilities.thinkingBudget !== 0
+        ? capabilities.thinkingBudget
+        : -1
+    let adjustedMaxTokens = maxOutputTokens
+    if (budget > 0 && adjustedMaxTokens <= budget) {
+      adjustedMaxTokens = budget + MAX_TOKENS_BUDGET_PADDING
+    }
+    return {
+      thinkingConfig: { includeThoughts: true, thinkingBudget: budget },
+      adjustedMaxTokens,
+    }
   }
 
   let budget = 10_240
@@ -419,6 +467,7 @@ export async function buildGeminiInnerRequest(
   config: Pick<AntigravityPluginConfig, 'systemPromptAppend'>,
   attachments: AttachmentReader | undefined,
   injectIdentityPatch: boolean,
+  capabilities?: DiscoveredModelCapabilities,
 ): Promise<GeminiRequest> {
   const model = options.model
   const allowDummyThought = isGeminiFamilyModel(model)
@@ -606,6 +655,7 @@ export async function buildGeminiInnerRequest(
     options.reasoningEffort,
     strippedThinking,
     maxOutputTokens,
+    capabilities,
   )
   maxOutputTokens = Math.min(adjustedMaxTokens, maxLimit)
 
@@ -1184,8 +1234,34 @@ export async function* parseAntigravitySseToStreamChunks(
   }
 }
 
+export interface EndpointProbeResult {
+  readonly endpoint: string
+  readonly status: number
+  readonly ok: boolean
+  readonly preview: string
+  readonly usedCreditsOverage?: boolean
+}
+
+export interface AntigravityProbeReport {
+  readonly requestedModel: string
+  readonly model: string
+  readonly email?: string
+  readonly planType?: string
+  readonly projectId: string
+  readonly userAgent: string
+  readonly results: readonly EndpointProbeResult[]
+}
+
 export class AntigravityHttpClient {
+  private readonly deprecatedModelMap = new Map<string, string>()
+  private readonly modelCapabilities = new Map<string, DiscoveredModelCapabilities>()
+
   constructor(private readonly deps: AntigravityHttpClientDeps) {}
+
+  private resolveUpstreamModelId(requestedModel: string): string {
+    const clean = requestedModel.trim().replace(/^models\//, '')
+    return this.deprecatedModelMap.get(clean) ?? clean
+  }
 
   private get fetchImpl(): typeof fetch {
     return this.deps.fetchImpl ?? fetch
@@ -1197,11 +1273,13 @@ export class AntigravityHttpClient {
 
   /**
    * Fetches live available models & quotas from Google Antigravity `v1internal:fetchAvailableModels`.
+   * Queries the same primary endpoint order as `streamViaCloudCode` (daily first for paid accounts,
+   * prod first for free accounts) because Google tracks quota separately per endpoint.
    */
   async fetchAvailableModels(signal?: AbortSignal): Promise<DiscoveredAntigravityModels> {
     const auth = await this.deps.authManager.getValidAuth({ signal })
     const payload = JSON.stringify({ project: auth.projectId })
-    const urls = getMetadataBaseUrls(this.deps.config.cloudCodeBaseUrls)
+    const urls = getForwardBaseUrls(this.deps.config.cloudCodeBaseUrls, auth.planType)
 
     let lastError: Error | undefined
     for (let i = 0; i < urls.length; i++) {
@@ -1231,6 +1309,9 @@ export class AntigravityHttpClient {
               readonly displayName?: string
               readonly supportsImages?: boolean
               readonly supportsThinking?: boolean
+              readonly thinkingBudget?: number
+              readonly recommended?: boolean
+              readonly isInternal?: boolean
               readonly maxTokens?: number
               readonly maxOutputTokens?: number
               readonly quotaInfo?: {
@@ -1242,12 +1323,22 @@ export class AntigravityHttpClient {
           readonly deprecatedModelIds?: Record<string, { readonly newModelId?: string }>
         }
 
-        const deprecated = new Set(Object.keys(parsed.deprecatedModelIds ?? {}))
-        const models: AntigravityModelDescriptor[] = []
+        const deprecated = new Set<string>()
+        for (const [oldId, rule] of Object.entries(parsed.deprecatedModelIds ?? {})) {
+          deprecated.add(oldId)
+          if (rule?.newModelId?.trim()) {
+            this.deprecatedModelMap.set(oldId, rule.newModelId.trim())
+          }
+        }
+        const entries: Array<{
+          readonly descriptor: AntigravityModelDescriptor
+          readonly recommended: boolean
+          readonly isPlaceholder: boolean
+        }> = []
         const quotaByModel: Record<string, AvailableModelQuota> = {}
 
         for (const [id, info] of Object.entries(parsed.models ?? {})) {
-          if (!id || deprecated.has(id)) continue
+          if (!id || deprecated.has(id) || info.isInternal === true) continue
           // Skip internal non-chat image-only utility IDs unless explicitly named
           const lower = id.toLowerCase()
           const isImageGenOnly = lower.includes('-image') && !lower.includes('flash')
@@ -1260,34 +1351,65 @@ export class AntigravityHttpClient {
             }
           }
 
+          const displayName = info.displayName?.trim() || id
+
+          // Fixed-tier model variants (e.g. -low/-medium/-high/-xhigh or "(High)" / "(XHigh)"
+          // display names) already lock thinking depth on Google's side; hide the redundant
+          // secondary reasoning-effort selector for them.
+          const isFixedTier = hasFixedTierVariant(id, displayName)
+
           const supportsThinking =
             info.supportsThinking ??
-            (isGeminiReasoningModel(id) ||
-              lower.includes('thinking') ||
-              lower.startsWith('claude-opus-4-6') ||
-              lower.startsWith('claude-sonnet-4-6') ||
-              lower.startsWith('gemini-2.5-pro'))
+            (!lower.includes('flash-lite') &&
+              (isGeminiReasoningModel(id) ||
+                lower.includes('thinking') ||
+                lower.startsWith('claude-opus-4-6') ||
+                lower.startsWith('claude-sonnet-4-6') ||
+                lower.startsWith('claude-opus-5') ||
+                lower.startsWith('claude-sonnet-5') ||
+                lower.startsWith('gemini-2.5-pro')))
 
-          const efforts = supportsThinking
-            ? lower.startsWith('gemini-4-carbon')
-              ? LEVEL_BASED_EFFORTS
-              : EXTENDED_EFFORTS
-            : []
+          this.modelCapabilities.set(id, {
+            supportsThinking,
+            fixedTier: isFixedTier,
+            ...(typeof info.thinkingBudget === 'number' ? { thinkingBudget: info.thinkingBudget } : {}),
+          })
 
-          models.push({
-            id,
-            name: info.displayName?.trim() || id,
-            contextWindow: info.maxTokens && info.maxTokens > 0 ? info.maxTokens : 1_000_000,
-            ...(info.maxOutputTokens && info.maxOutputTokens > 0
-              ? { defaultMaxTokens: info.maxOutputTokens }
-              : {}),
-            supportsImages: info.supportsImages ?? true,
-            efforts,
-            ...(efforts.length > 0 ? { defaultEffort: 'high' as ReasoningEffortId } : {}),
+          const efforts =
+            supportsThinking && !isFixedTier
+              ? lower.startsWith('gemini-4-carbon') || lower.startsWith('gemini-3-flash')
+                ? LEVEL_BASED_EFFORTS
+                : EXTENDED_EFFORTS
+              : []
+
+          entries.push({
+            recommended: info.recommended === true,
+            isPlaceholder: id.startsWith('MODEL_PLACEHOLDER_'),
+            descriptor: {
+              id,
+              name: displayName,
+              ...(displayName !== id ? { description: id } : {}),
+              contextWindow: info.maxTokens && info.maxTokens > 0 ? info.maxTokens : 1_000_000,
+              ...(info.maxOutputTokens && info.maxOutputTokens > 0
+                ? { defaultMaxTokens: info.maxOutputTokens }
+                : {}),
+              supportsImages: info.supportsImages ?? true,
+              efforts,
+              ...(efforts.length > 0 ? { defaultEffort: 'high' as ReasoningEffortId } : {}),
+            },
           })
         }
 
-        return { models, quotaByModel }
+        entries.sort((a, b) => {
+          if (a.isPlaceholder !== b.isPlaceholder) return a.isPlaceholder ? 1 : -1
+          if (a.recommended !== b.recommended) return a.recommended ? -1 : 1
+          return 0
+        })
+
+        return {
+          models: entries.map((entry) => entry.descriptor),
+          quotaByModel,
+        }
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error))
         if (signal?.aborted || i >= urls.length - 1) throw lastError
@@ -1295,6 +1417,101 @@ export class AntigravityHttpClient {
     }
 
     throw lastError ?? new Error('fetchAvailableModels failed on all Antigravity endpoints')
+  }
+
+  /**
+   * Runs a minimal `"hi"` connectivity & quota probe (matching sub2api's TestConnection payload,
+   * without tools or large history) against each Cloud Code endpoint so 429/403/404 causes are
+   * immediately visible.
+   */
+  async probeEndpoints(model: string, signal?: AbortSignal): Promise<AntigravityProbeReport> {
+    const auth = await this.deps.authManager.getValidAuth({ signal })
+    const requestedModel = model.trim().replace(/^models\//, '')
+    const normalizedModel = this.resolveUpstreamModelId(requestedModel)
+    const urls = getForwardBaseUrls(this.deps.config.cloudCodeBaseUrls, auth.planType)
+    const paidAccount = isPaidPlanType(auth.planType)
+    const results: EndpointProbeResult[] = []
+
+    const probeOnce = async (baseUrl: string, useCreditsOverage: boolean): Promise<EndpointProbeResult> => {
+      const envelope: V1InternalRequest = {
+        project: auth.projectId,
+        requestId: `agent-${randomUUID()}`,
+        userAgent: 'antigravity',
+        requestType: 'agent',
+        model: normalizedModel,
+        ...(useCreditsOverage ? { enabledCreditTypes: ['GOOGLE_ONE_AI'] } : {}),
+        request: {
+          contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+          systemInstruction: { role: 'user', parts: [{ text: ANTIGRAVITY_IDENTITY_PATCH }] },
+          generationConfig: { maxOutputTokens: 256 },
+          toolConfig: { functionCallingConfig: { mode: 'VALIDATED' } },
+          sessionId: generateStableSessionId([{ role: 'user', parts: [{ text: 'hi' }] }]),
+        },
+      }
+      try {
+        const res = await this.fetchImpl(`${baseUrl}/v1internal:streamGenerateContent?alt=sse`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${auth.accessToken}`,
+            'user-agent': this.userAgent,
+          },
+          body: JSON.stringify(envelope),
+          signal,
+        })
+        const raw = await res.text().catch(() => '')
+        if (res.ok) {
+          const texts: string[] = []
+          for (const line of raw.split(/\r?\n/)) {
+            const trimmed = line.trim()
+            if (!trimmed.startsWith('data:')) continue
+            try {
+              const unwrapped = unwrapGeminiResponse(JSON.parse(trimmed.slice(5).trim()))
+              for (const part of unwrapped?.payload.candidates?.[0]?.content?.parts ?? []) {
+                if (typeof part.text === 'string' && !part.thought) texts.push(part.text)
+              }
+            } catch {
+              // ignore non-JSON SSE lines
+            }
+          }
+          const preview = texts.join('').trim().slice(0, 120) || '(200 OK, empty text)'
+          return { endpoint: baseUrl, status: res.status, ok: true, preview, usedCreditsOverage: useCreditsOverage }
+        }
+        return {
+          endpoint: baseUrl,
+          status: res.status,
+          ok: false,
+          preview: raw.trim().slice(0, 320) || `HTTP ${res.status}`,
+          usedCreditsOverage: useCreditsOverage,
+        }
+      } catch (error) {
+        return {
+          endpoint: baseUrl,
+          status: 0,
+          ok: false,
+          preview: formatNetworkError(error),
+          usedCreditsOverage: useCreditsOverage,
+        }
+      }
+    }
+
+    for (const baseUrl of urls) {
+      const first = await probeOnce(baseUrl, false)
+      results.push(first)
+      if (!first.ok && first.status === 429 && paidAccount) {
+        results.push(await probeOnce(baseUrl, true))
+      }
+    }
+
+    return {
+      requestedModel,
+      model: normalizedModel,
+      email: auth.email,
+      planType: auth.planType,
+      projectId: auth.projectId,
+      userAgent: this.userAgent,
+      results,
+    }
   }
 
   /**
@@ -1377,11 +1594,13 @@ export class AntigravityHttpClient {
       throw new LlmError(msg, isMissing ? 'MISSING_CREDENTIAL' : 'AUTH', { cause: error })
     }
 
+    const resolvedModel = this.resolveUpstreamModelId(options.model)
     const innerRequest = await buildGeminiInnerRequest(
-      options,
+      { ...options, model: resolvedModel },
       this.deps.config,
       this.deps.resolveAttachments?.(),
       true,
+      this.modelCapabilities.get(resolvedModel),
     )
     const baseUrls = getForwardBaseUrls(this.deps.config.cloudCodeBaseUrls, auth.planType)
     const paidAccount = isPaidPlanType(auth.planType)
@@ -1397,7 +1616,7 @@ export class AntigravityHttpClient {
         requestId: `agent-${randomUUID()}`,
         userAgent: 'antigravity',
         requestType: 'agent',
-        model: options.model.replace(/^models\//, ''),
+        model: resolvedModel,
         ...(useCreditsOverage ? { enabledCreditTypes: ['GOOGLE_ONE_AI'] } : {}),
         request: innerRequest,
       }
@@ -1512,7 +1731,7 @@ export class AntigravityHttpClient {
         extractUpstreamErrorMessage(body, res.status, {
           parsed: parsedErr,
           host: hostLabel,
-          requestedModel: options.model,
+          requestedModel: resolvedModel,
         }),
         classifyHttpErrorCode(res.status, body, parsedErr),
         {
