@@ -25,7 +25,9 @@ import {
   AntigravityHttpClient,
   buildGeminiInnerRequest,
   hasFixedTierVariant,
+  neutralizeAntigravitySystemText,
   parseAntigravitySseToStreamChunks,
+  relocateSystemInstructionToContents,
   type AvailableModelQuota,
 } from './http-client.js'
 import { cleanAntigravityToolSchema } from './http-schema.js'
@@ -257,9 +259,11 @@ export {
   hasFixedTierVariant,
   installAntigravityBinary,
   loadStoredHttpCredentials,
+  neutralizeAntigravitySystemText,
   parseAntigravitySseToStreamChunks,
   parseOAuthCallbackInput,
   probeAntigravityVersion,
+  relocateSystemInstructionToContents,
   resolveEffectiveTransport,
   resolveIsolatedGeminiDir,
   syncUserGeminiCustomizations,
