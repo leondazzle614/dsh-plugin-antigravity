@@ -863,28 +863,61 @@ export function registerAntigravitySlashCommand(
           if (!httpIntegration) {
             return { kind: 'error', text: 'HTTP transport integration is not initialized.' }
           }
-          await httpIntegration.refreshModels().catch(() => {})
-          const targetModel = arg.trim() || httpIntegration.catalog.list()[0]?.id || config.defaultModel
+          const wantsLastOnly = arg.trim() === '--last' || arg.trim().toLowerCase() === 'last'
+          const explicitModel = wantsLastOnly ? '' : arg.trim()
+          const lines: string[] = []
+          let anyOk = false
+
           try {
-            const report = await httpIntegration.httpClient.probeEndpoints(targetModel)
-            const modelHeader =
-              report.requestedModel !== report.model
-                ? `${report.requestedModel} -> ${report.model}`
-                : report.model
-            const lines = [
-              `Google Antigravity HTTP Probe (${modelHeader}):`,
-              ...(report.email ? [`- Account: ${report.email}`] : []),
-              `- Plan: ${report.planType ?? 'unknown'}`,
-              `- Project: ${report.projectId}`,
-              `- User-Agent: ${report.userAgent}`,
-              '',
-              ...report.results.map((r) => {
-                const modeTag = r.mode === 'chat' ? ' [chat+tools]' : ' [minimal]'
-                const creditsTag = r.usedCreditsOverage ? ' [+GOOGLE_ONE_AI credits]' : ''
-                return `- ${r.endpoint}${modeTag}${creditsTag} -> HTTP ${r.status} (${r.ok ? 'OK' : 'FAIL'}): ${r.preview}`
-              }),
-            ]
-            return { kind: report.results.some((r) => r.ok) ? 'success' : 'error', text: lines.join('\n') }
+            if (!wantsLastOnly) {
+              await httpIntegration.refreshModels().catch(() => {})
+              const targetModel = explicitModel || httpIntegration.catalog.list()[0]?.id || config.defaultModel
+              const report = await httpIntegration.httpClient.probeEndpoints(targetModel)
+              if (report.results.some((r) => r.ok)) anyOk = true
+              const modelHeader =
+                report.requestedModel !== report.model
+                  ? `${report.requestedModel} -> ${report.model}`
+                  : report.model
+              lines.push(
+                `Google Antigravity HTTP Probe (${modelHeader}):`,
+                ...(report.email ? [`- Account: ${report.email}`] : []),
+                `- Plan: ${report.planType ?? 'unknown'}`,
+                `- Project: ${report.projectId}`,
+                `- User-Agent: ${report.userAgent}`,
+                '',
+                ...report.results.map((r) => {
+                  const modeTag = r.mode === 'chat' ? ' [chat+tools]' : ' [minimal]'
+                  const creditsTag = r.usedCreditsOverage ? ' [+GOOGLE_ONE_AI credits]' : ''
+                  return `- ${r.endpoint}${modeTag}${creditsTag} -> HTTP ${r.status} (${r.ok ? 'OK' : 'FAIL'}): ${r.preview}`
+                }),
+              )
+            }
+
+            if (httpIntegration.httpClient.hasLastFailedRequest()) {
+              const ablation = await httpIntegration.httpClient.probeLastFailure()
+              if (ablation) {
+                if (ablation.steps.some((s) => s.ok)) anyOk = true
+                if (lines.length > 0) lines.push('')
+                lines.push(
+                  `Last Failed Chat Ablation (${ablation.model} @ ${ablation.endpoint}, orig HTTP ${ablation.originalStatus}):`,
+                  `- Payload: ${ablation.payloadBytes}B | system: ${ablation.systemPartsCount} parts (${ablation.systemChars}c) | contents: ${ablation.contentsCount} turns [${ablation.contentRoles}] (${ablation.contentsChars}c, img=${ablation.hasImages}, tool=${ablation.hasToolCalls}, thought=${ablation.hasThoughts})`,
+                  `- Tools: ${ablation.toolsCount} (${ablation.toolsBytes}B): ${ablation.toolNames.join(', ') || '(none)'}`,
+                  `- generationConfig: ${ablation.generationConfigJson}`,
+                  ...ablation.systemPartDetails.map((d) => `- sys ${d}`),
+                  '',
+                  ...ablation.steps.map(
+                    (s) => `- [${s.label}] -> HTTP ${s.status} (${s.ok ? 'OK' : 'FAIL'}): ${s.preview}`,
+                  ),
+                )
+              }
+            } else if (wantsLastOnly) {
+              return {
+                kind: 'error',
+                text: 'No failed chat request captured yet in this session. Send a chat message first, then run `/antigravity probe`.',
+              }
+            }
+
+            return { kind: anyOk ? 'success' : 'error', text: lines.join('\n') }
           } catch (error) {
             return {
               kind: 'error',

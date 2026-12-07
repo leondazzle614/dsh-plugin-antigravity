@@ -1259,11 +1259,52 @@ export interface AntigravityProbeReport {
   readonly results: readonly EndpointProbeResult[]
 }
 
+export interface AblationStepResult {
+  readonly label: string
+  readonly status: number
+  readonly ok: boolean
+  readonly preview: string
+}
+
+export interface LastFailureAblationReport {
+  readonly model: string
+  readonly endpoint: string
+  readonly originalStatus: number
+  readonly payloadBytes: number
+  readonly systemPartsCount: number
+  readonly systemChars: number
+  readonly systemPartDetails: readonly string[]
+  readonly contentsCount: number
+  readonly contentRoles: string
+  readonly contentsChars: number
+  readonly hasImages: boolean
+  readonly hasToolCalls: boolean
+  readonly hasThoughts: boolean
+  readonly toolsCount: number
+  readonly toolsBytes: number
+  readonly toolNames: readonly string[]
+  readonly generationConfigJson: string
+  readonly sessionId?: string
+  readonly steps: readonly AblationStepResult[]
+}
+
+interface CapturedFailedRequest {
+  readonly model: string
+  readonly innerRequest: GeminiRequest
+  readonly status: number
+  readonly timestamp: number
+}
+
 export class AntigravityHttpClient {
   private readonly deprecatedModelMap = new Map<string, string>()
   private readonly modelCapabilities = new Map<string, DiscoveredModelCapabilities>()
+  private lastFailedRequest: CapturedFailedRequest | undefined
 
   constructor(private readonly deps: AntigravityHttpClientDeps) {}
+
+  hasLastFailedRequest(): boolean {
+    return this.lastFailedRequest !== undefined
+  }
 
   private resolveUpstreamModelId(requestedModel: string): string {
     const clean = requestedModel.trim().replace(/^models\//, '')
@@ -1579,6 +1620,187 @@ export class AntigravityHttpClient {
   }
 
   /**
+   * Replays and ablates the most recent failed real chat request (stored in memory only) against
+   * the account's primary Cloud Code endpoint to pinpoint which request component (tools, system
+   * prompt, conversation history, thinkingConfig, or sessionId) triggers upstream 429/400/5xx.
+   */
+  async probeLastFailure(signal?: AbortSignal): Promise<LastFailureAblationReport | undefined> {
+    const failed = this.lastFailedRequest
+    if (!failed) return undefined
+
+    const auth = await this.deps.authManager.getValidAuth({ signal })
+    const urls = getForwardBaseUrls(this.deps.config.cloudCodeBaseUrls, auth.planType)
+    const baseUrl = urls[0]!
+    const inner = failed.innerRequest
+
+    const systemParts = inner.systemInstruction?.parts ?? []
+    const systemChars = systemParts.reduce((sum, p) => sum + (p.text?.length ?? 0), 0)
+    const systemPartDetails = systemParts.map((p, idx) => {
+      const text = (p.text ?? '').replace(/\s+/g, ' ').trim()
+      const head = text.slice(0, 72)
+      return `#${idx}(${text.length}c): ${head}${text.length > 72 ? '…' : ''}`
+    })
+
+    const contents = inner.contents ?? []
+    const contentRoles = contents.map((c) => c.role).join(',')
+    let contentsChars = 0
+    let hasImages = false
+    let hasToolCalls = false
+    let hasThoughts = false
+    for (const c of contents) {
+      for (const p of c.parts) {
+        if (p.text) contentsChars += p.text.length
+        if (p.inlineData) hasImages = true
+        if (p.functionCall || p.functionResponse) hasToolCalls = true
+        if (p.thought) hasThoughts = true
+      }
+    }
+
+    const decls = inner.tools?.flatMap((t) => t.functionDeclarations ?? []) ?? []
+    const toolNames = decls.map((d) => d.name)
+    const toolsBytes = inner.tools ? Buffer.byteLength(JSON.stringify(inner.tools), 'utf8') : 0
+    const payloadBytes = Buffer.byteLength(JSON.stringify(inner), 'utf8')
+    const generationConfigJson = JSON.stringify(inner.generationConfig ?? {})
+
+    const runVariant = async (label: string, variant: GeminiRequest): Promise<AblationStepResult> => {
+      const envelope: V1InternalRequest = {
+        project: auth.projectId,
+        requestId: `agent-${randomUUID()}`,
+        userAgent: 'antigravity',
+        requestType: 'agent',
+        model: failed.model,
+        request: variant,
+      }
+      try {
+        const res = await this.fetchImpl(`${baseUrl}/v1internal:streamGenerateContent?alt=sse`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${auth.accessToken}`,
+            'user-agent': this.userAgent,
+          },
+          body: JSON.stringify(envelope),
+          signal,
+        })
+        const raw = await res.text().catch(() => '')
+        if (res.ok) {
+          const texts: string[] = []
+          for (const line of raw.split(/\r?\n/)) {
+            const trimmed = line.trim()
+            if (!trimmed.startsWith('data:')) continue
+            try {
+              const unwrapped = unwrapGeminiResponse(JSON.parse(trimmed.slice(5).trim()))
+              for (const part of unwrapped?.payload.candidates?.[0]?.content?.parts ?? []) {
+                if (typeof part.text === 'string' && !part.thought) texts.push(part.text)
+              }
+            } catch {
+              // ignore non-JSON SSE lines
+            }
+          }
+          return {
+            label,
+            status: res.status,
+            ok: true,
+            preview: texts.join('').trim().slice(0, 80) || '(200 OK)',
+          }
+        }
+        const parsed = parseGoogleRpcError(raw, res.status, res.headers)
+        return {
+          label,
+          status: res.status,
+          ok: false,
+          preview: `${parsed.reason || parsed.rpcStatus || `HTTP ${res.status}`}: ${parsed.message.slice(0, 140)}`,
+        }
+      } catch (error) {
+        return {
+          label,
+          status: 0,
+          ok: false,
+          preview: formatNetworkError(error),
+        }
+      }
+    }
+
+    const steps: AblationStepResult[] = []
+    const fullRes = await runVariant('replay-full', inner)
+    steps.push(fullRes)
+
+    let noToolsRes: AblationStepResult | undefined
+    if (decls.length > 0) {
+      const withoutTools: GeminiRequest = { ...inner }
+      delete withoutTools.tools
+      noToolsRes = await runVariant(`no-tools (${decls.length} removed)`, withoutTools)
+      steps.push(noToolsRes)
+    }
+
+    if (systemParts.length > 1 || (systemParts.length === 1 && !systemParts[0]?.text?.includes('You are Antigravity'))) {
+      const minimalSys: GeminiRequest = {
+        ...inner,
+        systemInstruction: { role: 'user', parts: [{ text: ANTIGRAVITY_IDENTITY_PATCH }] },
+      }
+      steps.push(await runVariant(`minimal-system (${systemChars}c -> patch only)`, minimalSys))
+    }
+
+    if (contents.length > 1) {
+      const lastUser = [...contents].reverse().find((c) => c.role === 'user') ?? contents[contents.length - 1]!
+      const lastOnly: GeminiRequest = { ...inner, contents: [lastUser] }
+      steps.push(await runVariant(`last-user-only (${contents.length} -> 1 turn)`, lastOnly))
+    }
+
+    if (inner.generationConfig?.thinkingConfig) {
+      const genCopy: GeminiGenerationConfig = { ...inner.generationConfig }
+      delete genCopy.thinkingConfig
+      steps.push(await runVariant('no-thinkingConfig', { ...inner, generationConfig: genCopy }))
+    }
+
+    steps.push(
+      await runVariant('fresh-sessionId', {
+        ...inner,
+        sessionId: generateStableSessionId([{ role: 'user', parts: [{ text: randomUUID() }] }]),
+      }),
+    )
+
+    // If removing tools fixed the failure, bisect tools into first half vs second half
+    if (!fullRes.ok && noToolsRes?.ok && decls.length > 1) {
+      const mid = Math.ceil(decls.length / 2)
+      steps.push(
+        await runVariant(`tools-first-half (0..${mid - 1})`, {
+          ...inner,
+          tools: [{ functionDeclarations: decls.slice(0, mid) }],
+        }),
+      )
+      steps.push(
+        await runVariant(`tools-second-half (${mid}..${decls.length - 1})`, {
+          ...inner,
+          tools: [{ functionDeclarations: decls.slice(mid) }],
+        }),
+      )
+    }
+
+    return {
+      model: failed.model,
+      endpoint: baseUrl,
+      originalStatus: failed.status,
+      payloadBytes,
+      systemPartsCount: systemParts.length,
+      systemChars,
+      systemPartDetails,
+      contentsCount: contents.length,
+      contentRoles,
+      contentsChars,
+      hasImages,
+      hasToolCalls,
+      hasThoughts,
+      toolsCount: decls.length,
+      toolsBytes,
+      toolNames,
+      generationConfigJson,
+      sessionId: inner.sessionId,
+      steps,
+    }
+  }
+
+  /**
    * Streams a DSH `GenerateOptions` turn directly over HTTPS (Cloud Code `v1internal` via OAuth,
    * or direct Gemini `v1beta` when `authMethod === 'gemini-api-key'`).
    */
@@ -1732,12 +1954,21 @@ export class AntigravityHttpClient {
         }
 
         if (res.ok) {
+          this.lastFailedRequest = undefined
           yield* parseAntigravitySseToStreamChunks(res, options.model, options.signal)
           return
         }
 
         const body = await res.text().catch(() => '')
         const parsedErr = parseGoogleRpcError(body, res.status, res.headers)
+        if (res.status !== 401) {
+          this.lastFailedRequest = {
+            model: resolvedModel,
+            innerRequest,
+            status: res.status,
+            timestamp: Date.now(),
+          }
+        }
 
         // 401 Unauthorized -> force refresh OAuth token once and retry on same endpoint
         if (res.status === 401 && !retriedAuth) {
@@ -1814,6 +2045,12 @@ export class AntigravityHttpClient {
           break
         }
 
+        this.lastFailedRequest = {
+          model: resolvedModel,
+          innerRequest,
+          status: res.status,
+          timestamp: Date.now(),
+        }
         throw lastFailure
       }
     }
