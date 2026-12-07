@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import {
   LlmError,
+  createUserMessage,
   type AssistantMessage,
   type BuiltinLlmFailureCode,
   type ContentBlock,
@@ -250,6 +251,7 @@ export interface DiscoveredModelCapabilities {
   readonly supportsThinking?: boolean
   readonly fixedTier?: boolean
   readonly thinkingBudget?: number
+  readonly maxOutputTokens?: number
 }
 
 export function generateStableSessionId(contents: readonly GeminiContent[], explicitSessionId?: string): string {
@@ -647,7 +649,11 @@ export async function buildGeminiInnerRequest(
     systemParts.push({ text })
   }
 
-  const maxLimit = isClaudeFamilyModel(model) ? MAX_OUTPUT_TOKENS_CLAUDE : MAX_OUTPUT_TOKENS_GEMINI
+  const baseMaxLimit = isClaudeFamilyModel(model) ? MAX_OUTPUT_TOKENS_CLAUDE : MAX_OUTPUT_TOKENS_GEMINI
+  const maxLimit =
+    capabilities?.maxOutputTokens && capabilities.maxOutputTokens > 0
+      ? Math.min(baseMaxLimit, capabilities.maxOutputTokens)
+      : baseMaxLimit
   let maxOutputTokens = options.maxTokens && options.maxTokens > 0 ? options.maxTokens : DEFAULT_MAX_OUTPUT_TOKENS
 
   const { thinkingConfig, adjustedMaxTokens } = buildThinkingConfig(
@@ -1236,6 +1242,7 @@ export async function* parseAntigravitySseToStreamChunks(
 
 export interface EndpointProbeResult {
   readonly endpoint: string
+  readonly mode?: 'minimal' | 'chat'
   readonly status: number
   readonly ok: boolean
   readonly preview: string
@@ -1373,6 +1380,7 @@ export class AntigravityHttpClient {
             supportsThinking,
             fixedTier: isFixedTier,
             ...(typeof info.thinkingBudget === 'number' ? { thinkingBudget: info.thinkingBudget } : {}),
+            ...(info.maxOutputTokens && info.maxOutputTokens > 0 ? { maxOutputTokens: info.maxOutputTokens } : {}),
           })
 
           const efforts =
@@ -1420,9 +1428,9 @@ export class AntigravityHttpClient {
   }
 
   /**
-   * Runs a minimal `"hi"` connectivity & quota probe (matching sub2api's TestConnection payload,
-   * without tools or large history) against each Cloud Code endpoint so 429/403/404 causes are
-   * immediately visible.
+   * Runs a minimal `"hi"` connectivity probe (matching sub2api's TestConnection payload) and,
+   * when that succeeds, a full chat-like probe (with `thinkingConfig` + sample tool declaration)
+   * against the account's forward Cloud Code endpoint so 429/403/404/503 causes are immediately visible.
    */
   async probeEndpoints(model: string, signal?: AbortSignal): Promise<AntigravityProbeReport> {
     const auth = await this.deps.authManager.getValidAuth({ signal })
@@ -1432,7 +1440,50 @@ export class AntigravityHttpClient {
     const paidAccount = isPaidPlanType(auth.planType)
     const results: EndpointProbeResult[] = []
 
-    const probeOnce = async (baseUrl: string, useCreditsOverage: boolean): Promise<EndpointProbeResult> => {
+    const probeOnce = async (
+      baseUrl: string,
+      mode: 'minimal' | 'chat',
+      useCreditsOverage: boolean,
+    ): Promise<EndpointProbeResult> => {
+      const innerRequest: GeminiRequest =
+        mode === 'minimal'
+          ? {
+              contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+              systemInstruction: { role: 'user', parts: [{ text: ANTIGRAVITY_IDENTITY_PATCH }] },
+              generationConfig: { maxOutputTokens: 256 },
+              toolConfig: { functionCallingConfig: { mode: 'VALIDATED' } },
+              sessionId: generateStableSessionId([{ role: 'user', parts: [{ text: 'hi' }] }]),
+            }
+          : await buildGeminiInnerRequest(
+              {
+                provider: this.deps.config.providerId,
+                model: normalizedModel,
+                system: 'Reply concisely with OK.',
+                messages: [
+                  createUserMessage({
+                    content: [{ type: 'text', text: 'Reply with OK.' }],
+                    source: { kind: 'user' },
+                  }),
+                ],
+                tools: [
+                  {
+                    name: 'probe_echo',
+                    description: 'Echo a short string.',
+                    parameters: {
+                      type: 'object',
+                      properties: { text: { type: 'string' } },
+                      required: ['text'],
+                      additionalProperties: false,
+                    },
+                  },
+                ],
+              },
+              this.deps.config,
+              undefined,
+              true,
+              this.modelCapabilities.get(normalizedModel),
+            )
+
       const envelope: V1InternalRequest = {
         project: auth.projectId,
         requestId: `agent-${randomUUID()}`,
@@ -1440,13 +1491,7 @@ export class AntigravityHttpClient {
         requestType: 'agent',
         model: normalizedModel,
         ...(useCreditsOverage ? { enabledCreditTypes: ['GOOGLE_ONE_AI'] } : {}),
-        request: {
-          contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
-          systemInstruction: { role: 'user', parts: [{ text: ANTIGRAVITY_IDENTITY_PATCH }] },
-          generationConfig: { maxOutputTokens: 256 },
-          toolConfig: { functionCallingConfig: { mode: 'VALIDATED' } },
-          sessionId: generateStableSessionId([{ role: 'user', parts: [{ text: 'hi' }] }]),
-        },
+        request: innerRequest,
       }
       try {
         const res = await this.fetchImpl(`${baseUrl}/v1internal:streamGenerateContent?alt=sse`, {
@@ -1475,10 +1520,18 @@ export class AntigravityHttpClient {
             }
           }
           const preview = texts.join('').trim().slice(0, 120) || '(200 OK, empty text)'
-          return { endpoint: baseUrl, status: res.status, ok: true, preview, usedCreditsOverage: useCreditsOverage }
+          return {
+            endpoint: baseUrl,
+            mode,
+            status: res.status,
+            ok: true,
+            preview,
+            usedCreditsOverage: useCreditsOverage,
+          }
         }
         return {
           endpoint: baseUrl,
+          mode,
           status: res.status,
           ok: false,
           preview: raw.trim().slice(0, 320) || `HTTP ${res.status}`,
@@ -1487,6 +1540,7 @@ export class AntigravityHttpClient {
       } catch (error) {
         return {
           endpoint: baseUrl,
+          mode,
           status: 0,
           ok: false,
           preview: formatNetworkError(error),
@@ -1496,10 +1550,20 @@ export class AntigravityHttpClient {
     }
 
     for (const baseUrl of urls) {
-      const first = await probeOnce(baseUrl, false)
-      results.push(first)
-      if (!first.ok && first.status === 429 && paidAccount) {
-        results.push(await probeOnce(baseUrl, true))
+      const minimal = await probeOnce(baseUrl, 'minimal', false)
+      results.push(minimal)
+      let useCreditsForChat = false
+      if (!minimal.ok && minimal.status === 429 && paidAccount) {
+        const overage = await probeOnce(baseUrl, 'minimal', true)
+        results.push(overage)
+        if (overage.ok) useCreditsForChat = true
+      }
+      if (minimal.ok || useCreditsForChat) {
+        const chatProbe = await probeOnce(baseUrl, 'chat', useCreditsForChat)
+        results.push(chatProbe)
+        if (!chatProbe.ok && chatProbe.status === 429 && paidAccount && !useCreditsForChat) {
+          results.push(await probeOnce(baseUrl, 'chat', true))
+        }
       }
     }
 
@@ -1606,9 +1670,7 @@ export class AntigravityHttpClient {
     const paidAccount = isPaidPlanType(auth.planType)
     let retriedAuth = false
     let retriedSignature = false
-    let retriedCreditsOverage = false
-    let transientRetries = 0
-    const MAX_TRANSIENT_RETRIES = 2
+    const MAX_TRANSIENT_RETRIES = 3
 
     const makeBody = (useCreditsOverage = false): string => {
       const envelope: V1InternalRequest = {
@@ -1624,6 +1686,7 @@ export class AntigravityHttpClient {
     }
 
     let lastFailure: LlmError | undefined
+    const priorEndpointNotes: string[] = []
 
     for (let urlIdx = 0; urlIdx < baseUrls.length; urlIdx++) {
       const baseUrl = baseUrls[urlIdx]!
@@ -1635,116 +1698,124 @@ export class AntigravityHttpClient {
         // keep raw baseUrl
       }
 
-      let res: Response
-      try {
-        res = await this.fetchImpl(url, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            authorization: `Bearer ${auth.accessToken}`,
-            'user-agent': this.userAgent,
-          },
-          body: makeBody(retriedCreditsOverage),
-          signal: options.signal,
-        })
-      } catch (error) {
-        if (options.signal?.aborted) {
-          throw new LlmError('Antigravity HTTP request aborted', 'ABORTED', { cause: error })
+      let retriedCreditsOverage = false
+      let transientRetries = 0
+
+      while (true) {
+        let res: Response
+        try {
+          res = await this.fetchImpl(url, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${auth.accessToken}`,
+              'user-agent': this.userAgent,
+            },
+            body: makeBody(retriedCreditsOverage),
+            signal: options.signal,
+          })
+        } catch (error) {
+          if (options.signal?.aborted) {
+            throw new LlmError('Antigravity HTTP request aborted', 'ABORTED', { cause: error })
+          }
+          const netMsg = formatNetworkError(error)
+          lastFailure = new LlmError(
+            `Antigravity Cloud Code network error (${hostLabel}): ${netMsg}`,
+            'TRANSPORT',
+            { cause: error },
+          )
+          if (urlIdx < baseUrls.length - 1) {
+            priorEndpointNotes.push(`${hostLabel}=network(${netMsg.slice(0, 80)})`)
+            break
+          }
+          throw lastFailure
         }
+
+        if (res.ok) {
+          yield* parseAntigravitySseToStreamChunks(res, options.model, options.signal)
+          return
+        }
+
+        const body = await res.text().catch(() => '')
+        const parsedErr = parseGoogleRpcError(body, res.status, res.headers)
+
+        // 401 Unauthorized -> force refresh OAuth token once and retry on same endpoint
+        if (res.status === 401 && !retriedAuth) {
+          retriedAuth = true
+          try {
+            auth = await this.deps.authManager.getValidAuth({ forceRefresh: true, signal: options.signal })
+            continue
+          } catch (refreshError) {
+            throw new LlmError(
+              `Antigravity token refresh failed after HTTP 401: ${refreshError instanceof Error ? refreshError.message : String(refreshError)}`,
+              'AUTH',
+              { status: 401, cause: refreshError },
+            )
+          }
+        }
+
+        // 400 corrupted thoughtSignature on Gemini -> clean to dummy signature once and retry
+        if (
+          res.status === 400 &&
+          !retriedSignature &&
+          isGeminiFamilyModel(options.model) &&
+          isSignatureErrorBody(body) &&
+          sanitizeThoughtSignaturesToDummy(innerRequest)
+        ) {
+          retriedSignature = true
+          continue
+        }
+
+        // Explicit QUOTA_EXHAUSTED on a paid account -> immediately try Google One AI Credits once on this endpoint
+        if (res.status === 429 && paidAccount && !retriedCreditsOverage && parsedErr.isQuotaExhausted) {
+          retriedCreditsOverage = true
+          continue
+        }
+
+        // Transient 503 (e.g. MODEL_CAPACITY_EXHAUSTED) or short-delay non-QUOTA_EXHAUSTED 429:
+        // retry on the SAME primary endpoint first before giving up or burning AI Credits.
+        const isShortDelayRetryable =
+          (res.status === 503 && (parsedErr.isModelCapacityExhausted || parsedErr.retryDelayMs !== undefined)) ||
+          (res.status === 429 &&
+            !parsedErr.isQuotaExhausted &&
+            !retriedCreditsOverage &&
+            (parsedErr.retryDelayMs === undefined || parsedErr.retryDelayMs <= 8_000))
+
+        if (isShortDelayRetryable && transientRetries < MAX_TRANSIENT_RETRIES) {
+          transientRetries += 1
+          const waitMs = Math.min(Math.max(parsedErr.retryDelayMs ?? transientRetries * 1000, 1000), 8_000)
+          await sleepWithAbort(waitMs, options.signal)
+          continue
+        }
+
+        // After transient retries still return bare 429 on a paid account, try AI Credits overage once on this endpoint.
+        if (res.status === 429 && paidAccount && !retriedCreditsOverage) {
+          retriedCreditsOverage = true
+          continue
+        }
+
+        const primarySuffix =
+          priorEndpointNotes.length > 0 ? ` (prior: ${priorEndpointNotes.join('; ')})` : ''
         lastFailure = new LlmError(
-          `Antigravity Cloud Code network error (${baseUrl}): ${formatNetworkError(error)}`,
-          'TRANSPORT',
-          { cause: error },
+          extractUpstreamErrorMessage(body, res.status, {
+            parsed: parsedErr,
+            host: hostLabel,
+            requestedModel: resolvedModel,
+          }) + primarySuffix,
+          classifyHttpErrorCode(res.status, body, parsedErr),
+          {
+            status: res.status,
+            ...(parsedErr.retryDelayMs !== undefined ? { providerRetryAfterMs: parsedErr.retryDelayMs } : {}),
+          },
         )
-        if (urlIdx < baseUrls.length - 1) continue
+
+        if (shouldFallbackEndpoint(res.status) && urlIdx < baseUrls.length - 1) {
+          priorEndpointNotes.push(`${hostLabel}=HTTP ${res.status}${parsedErr.reason ? `(${parsedErr.reason})` : ''}`)
+          break
+        }
+
         throw lastFailure
       }
-
-      if (res.ok) {
-        yield* parseAntigravitySseToStreamChunks(res, options.model, options.signal)
-        return
-      }
-
-      const body = await res.text().catch(() => '')
-      const parsedErr = parseGoogleRpcError(body, res.status, res.headers)
-
-      // 401 Unauthorized -> force refresh OAuth token once and retry on same endpoint
-      if (res.status === 401 && !retriedAuth) {
-        retriedAuth = true
-        try {
-          auth = await this.deps.authManager.getValidAuth({ forceRefresh: true, signal: options.signal })
-          urlIdx -= 1
-          continue
-        } catch (refreshError) {
-          throw new LlmError(
-            `Antigravity token refresh failed after HTTP 401: ${refreshError instanceof Error ? refreshError.message : String(refreshError)}`,
-            'AUTH',
-            { status: 401, cause: refreshError },
-          )
-        }
-      }
-
-      // 400 corrupted thoughtSignature on Gemini -> clean to dummy signature once and retry
-      if (
-        res.status === 400 &&
-        !retriedSignature &&
-        isGeminiFamilyModel(options.model) &&
-        isSignatureErrorBody(body) &&
-        sanitizeThoughtSignaturesToDummy(innerRequest)
-      ) {
-        retriedSignature = true
-        urlIdx -= 1
-        continue
-      }
-
-      // Paid Pro/Ultra accounts:
-      // 1) On explicit QUOTA_EXHAUSTED, immediately try Google One AI Credits overage once.
-      // 2) On bare 429, fail over to the alternate endpoint first (avoid burning credits on
-      //    URL-level throttling); only try credits overage after the last endpoint also returns 429.
-      if (
-        res.status === 429 &&
-        paidAccount &&
-        !retriedCreditsOverage &&
-        (parsedErr.isQuotaExhausted || urlIdx === baseUrls.length - 1)
-      ) {
-        retriedCreditsOverage = true
-        urlIdx -= 1
-        continue
-      }
-
-      // Transient short-delay 429 or 503 MODEL_CAPACITY_EXHAUSTED: brief backoff & retry on same endpoint
-      const isShortDelayRetryable =
-        (res.status === 503 && parsedErr.isModelCapacityExhausted) ||
-        (res.status === 429 &&
-          !parsedErr.isQuotaExhausted &&
-          (parsedErr.retryDelayMs === undefined || parsedErr.retryDelayMs <= 8_000))
-
-      if (isShortDelayRetryable && urlIdx === baseUrls.length - 1 && transientRetries < MAX_TRANSIENT_RETRIES) {
-        transientRetries += 1
-        const waitMs = Math.min(Math.max(parsedErr.retryDelayMs ?? transientRetries * 1500, 1000), 8_000)
-        await sleepWithAbort(waitMs, options.signal)
-        urlIdx -= 1
-        continue
-      }
-
-      lastFailure = new LlmError(
-        extractUpstreamErrorMessage(body, res.status, {
-          parsed: parsedErr,
-          host: hostLabel,
-          requestedModel: resolvedModel,
-        }),
-        classifyHttpErrorCode(res.status, body, parsedErr),
-        {
-          status: res.status,
-          ...(parsedErr.retryDelayMs !== undefined ? { providerRetryAfterMs: parsedErr.retryDelayMs } : {}),
-        },
-      )
-
-      if (shouldFallbackEndpoint(res.status) && urlIdx < baseUrls.length - 1) {
-        continue
-      }
-
-      throw lastFailure
     }
 
     throw lastFailure ?? new LlmError('Antigravity Cloud Code request failed', 'TRANSPORT')

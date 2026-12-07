@@ -122,10 +122,17 @@ export function getForwardBaseUrls(override?: readonly string[], planType?: stri
   if (override && override.length > 0) {
     return override.map((url) => url.replace(/\/+$/, ''))
   }
-  // Matches sub2api resolveAntigravityForwardBaseURL: paid accounts (Pro/Ultra) prefer daily first;
-  // Free accounts prefer prod first to avoid daily-endpoint 401/429 rejections.
+  // Matches sub2api resolveAntigravityForwardBaseURL (`availableURLs := []string{baseURL}`):
+  // Google binds Pro/Ultra paid accounts to daily-cloudcode-pa (prod always returns 429 for them)
+  // and Free accounts to cloudcode-pa (daily rejects them with 401/429). Never fall back across
+  // mismatched endpoints when planType is known, otherwise transient errors on the primary endpoint
+  // skip retries and get masked by a permanent 429 from the wrong endpoint.
   if (isPaidPlanType(planType)) {
-    return [ANTIGRAVITY_DAILY_BASE_URL, ANTIGRAVITY_PROD_BASE_URL]
+    return [ANTIGRAVITY_DAILY_BASE_URL]
+  }
+  const normalizedPlan = (planType ?? '').trim().toLowerCase()
+  if (normalizedPlan === 'free' || normalizedPlan === 'free-tier') {
+    return [ANTIGRAVITY_PROD_BASE_URL]
   }
   return [ANTIGRAVITY_PROD_BASE_URL, ANTIGRAVITY_DAILY_BASE_URL]
 }

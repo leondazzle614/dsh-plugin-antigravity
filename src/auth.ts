@@ -879,8 +879,9 @@ export function registerAntigravitySlashCommand(
               `- User-Agent: ${report.userAgent}`,
               '',
               ...report.results.map((r) => {
-                const tag = r.usedCreditsOverage ? ' [+GOOGLE_ONE_AI credits]' : ''
-                return `- ${r.endpoint}${tag} -> HTTP ${r.status} (${r.ok ? 'OK' : 'FAIL'}): ${r.preview}`
+                const modeTag = r.mode === 'chat' ? ' [chat+tools]' : ' [minimal]'
+                const creditsTag = r.usedCreditsOverage ? ' [+GOOGLE_ONE_AI credits]' : ''
+                return `- ${r.endpoint}${modeTag}${creditsTag} -> HTTP ${r.status} (${r.ok ? 'OK' : 'FAIL'}): ${r.preview}`
               }),
             ]
             return { kind: report.results.some((r) => r.ok) ? 'success' : 'error', text: lines.join('\n') }
