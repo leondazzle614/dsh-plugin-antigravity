@@ -131,6 +131,18 @@ test('parseOAuthCallbackInput parses full callback URL, query string, bare code,
     parseOAuthCallbackInput('bare-auth-code-999'),
     { code: 'bare-auth-code-999' },
   )
+  assert.deepEqual(
+    parseOAuthCallbackInput('将此代码粘贴到您的程序中以完成身份验证：\n4/0ABCO_test-Code.12345'),
+    { code: '4/0ABCO_test-Code.12345' },
+  )
+  assert.deepEqual(
+    parseOAuthCallbackInput('Paste this code into your application: `4%2F0ABCO_encoded-999`'),
+    { code: '4/0ABCO_encoded-999' },
+  )
+  assert.deepEqual(
+    parseOAuthCallbackInput('https://antigravity.google/oauth-callback?state=st1&code=4%2F0ABCO_official'),
+    { code: '4/0ABCO_official', state: 'st1' },
+  )
   assert.throws(
     () => parseOAuthCallbackInput('http://localhost:8085/callback?error=access_denied'),
     /access_denied/,
@@ -206,7 +218,9 @@ test('AntigravityHttpAuthManager completes PKCE login, runs onboardUser fallback
     const mobileFlow = await manager.startLogin({ enableLoopback: false })
     assert.equal(mobileFlow.loopbackListening, false)
     assert.equal(mobileFlow.localStartUrl, undefined)
+    assert.equal(mobileFlow.redirectUri, 'https://antigravity.google/oauth-callback')
     assert.match(mobileFlow.authUrl, /^https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth\?response_type=code&/)
+    assert.match(mobileFlow.authUrl, /redirect_uri=https%3A%2F%2Fantigravity\.google%2Foauth-callback/)
 
     const flow = await manager.startLogin({ enableLoopback: true })
     assert.match(flow.authUrl, /^https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth\?response_type=code&/)

@@ -12,6 +12,8 @@ import { createRegistryServer } from '../scripts/npm-registry-server.mjs'
 import {
   DesktopLoginSessionManager,
   buildAntigravityEnv,
+  extractDesktopOAuthCodeInput,
+  looksLikeOAuthCodeInput,
   probeAntigravityAuthStatus,
   runAntigravityLogin,
   runAntigravityLogout,
@@ -534,7 +536,19 @@ test('DesktopLoginSessionManager manual flow emits authUrl immediately and compl
     assert.equal(started.authUrl, expectedUrl)
     assert.equal(mgr.hasPending(), true)
 
-    const done = await mgr.completeWithInput('4/0A-test-code')
+    // Verify extraction of bare `4/0...` code even when wrapped in Chinese Google prompt text!
+    assert.equal(looksLikeOAuthCodeInput('将此代码粘贴到您的程序中以完成身份验证\n4/0ABCO_demo-code123'), true)
+    assert.deepEqual(
+      extractDesktopOAuthCodeInput('将此代码粘贴到您的程序中以完成身份验证：\n`4/0ABCO_demo-code123`'),
+      { kind: 'code', value: '4/0ABCO_demo-code123', code: '4/0ABCO_demo-code123' },
+    )
+    assert.deepEqual(
+      extractDesktopOAuthCodeInput('4%2F0ABCO_url_encoded123'),
+      { kind: 'code', value: '4/0ABCO_url_encoded123', code: '4/0ABCO_url_encoded123' },
+    )
+
+    // Feed dirty pasted prompt text + `4/0A-test-code` into completeWithInput -> must send clean `4/0A-test-code` to stdin!
+    const done = await mgr.completeWithInput('将此代码粘贴到您的程序中以完成身份验证：\n4/0A-test-code')
     assert.equal(done.ok, true)
     assert.equal(mgr.hasPending(), false)
     assert.equal(completedHookCalled, true)

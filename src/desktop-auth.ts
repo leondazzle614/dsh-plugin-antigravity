@@ -51,7 +51,78 @@ const STRIPPED_ENV_KEYS_LOWER = new Set(STRIPPED_ENV_KEYS.map((key) => key.toLow
 const SSH_ENV_KEYS_LOWER = new Set(['ssh_connection', 'ssh_client', 'ssh_tty'])
 
 const AUTH_URL_REGEX = /https:\/\/accounts\.google\.com\/[^\s"'<>]+/
+const GOOGLE_OAUTH_CODE_REGEX = /(?:^|[\s"'`<(:=：])((?:4\/0|4%2[fF]0)[A-Za-z0-9._~%+/@-]{8,})(?=$|[\s"'`>)\],;。，])/
+const CALLBACK_URL_REGEX = /https?:\/\/[^\s"'`<>]+/i
 const BROWSER_MARKER = '[dsh-agy-auth-url] '
+
+/**
+ * Extracts a clean Google OAuth authorization code (`4/0...`) or callback URL from arbitrary
+ * user-pasted text (including when copied together with Google's "Paste this code into your
+ * application to complete authentication" / 「将此代码粘贴到您的程序中以完成身份验证」 prompt text,
+ * quotes, backticks, newlines, or URL-encoded `4%2F0...`).
+ */
+export function extractDesktopOAuthCodeInput(rawInput: string): {
+  readonly kind: 'url' | 'code'
+  readonly value: string
+  readonly code?: string
+  readonly state?: string
+} {
+  const raw = rawInput.trim()
+  const stripped = raw.replace(/^["'`<]+|["'`>]+$/g, '').trim()
+
+  // 1. Embedded callback URL (e.g. https://antigravity.google/oauth-callback?code=4%2F0... or http://localhost:.../auth/callback?...)
+  const urlMatch = CALLBACK_URL_REGEX.exec(raw)
+  if (urlMatch) {
+    const cleanUrl = urlMatch[0].replace(/["'`>,;。，]+$/, '')
+    try {
+      const parsed = new URL(cleanUrl)
+      const code = parsed.searchParams.get('code')?.trim() || undefined
+      const state = parsed.searchParams.get('state')?.trim() || undefined
+      return { kind: 'url', value: cleanUrl, ...(code ? { code } : {}), ...(state ? { state } : {}) }
+    } catch {
+      return { kind: 'url', value: cleanUrl }
+    }
+  }
+
+  // 2. Query string snippet (e.g. ?code=4%2F0...&state=...)
+  if (stripped.includes('code=')) {
+    const queryStr = stripped.startsWith('?') ? stripped.slice(1) : stripped
+    const params = new URLSearchParams(queryStr)
+    const code = params.get('code')?.trim()
+    if (code) {
+      const state = params.get('state')?.trim() || undefined
+      return { kind: 'code', value: code, code, ...(state ? { state } : {}) }
+    }
+  }
+
+  // 3. Bare `4/0...` (or URL-encoded `4%2F0...`) Google OAuth authorization code anywhere in pasted text
+  const codeMatch = GOOGLE_OAUTH_CODE_REGEX.exec(raw)
+  if (codeMatch?.[1]) {
+    let extracted = codeMatch[1].trim()
+    if (/^4%2[fF]0/.test(extracted)) {
+      try {
+        extracted = decodeURIComponent(extracted)
+      } catch {
+        extracted = extracted.replace(/^4%2[fF]0/, '4/0')
+      }
+    }
+    return { kind: 'code', value: extracted, code: extracted }
+  }
+
+  // 4. Fallback: first non-empty token/line
+  const firstLine = stripped.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0) ?? stripped
+  return { kind: 'code', value: firstLine, code: firstLine }
+}
+
+export function looksLikeOAuthCodeInput(rawInput: string): boolean {
+  const trimmed = rawInput.trim()
+  if (!trimmed) return false
+  return (
+    GOOGLE_OAUTH_CODE_REGEX.test(trimmed) ||
+    /https?:\/\/(?:antigravity\.google\/oauth-callback|localhost(?::\d+)?\/|127\.0\.0\.1(?::\d+)?\/)/i.test(trimmed) ||
+    /(?:^|[?&])code=/.test(trimmed)
+  )
+}
 const DEFAULT_LOGIN_TIMEOUT_MS = 5 * 60 * 1000
 const CHAT_LOGIN_URL_WAIT_MS = 6_000
 const AUTH_PROBE_TIMEOUT_MS = 3_500
@@ -1247,9 +1318,15 @@ export class DesktopLoginSessionManager {
       }
     }
 
+    const extracted = extractDesktopOAuthCodeInput(trimmed)
+
     if (current.kind === 'manual') {
+      // `antigravity acp --login` accepts either a clean `4/0...` authorization code OR the full
+      // callback URL on a single stdin line. Passing the extracted clean value ensures pasted
+      // Chinese/English instruction text ("将此代码粘贴到您的程序中以完成身份验证") never breaks it.
+      const stdinPayload = extracted.value
       try {
-        current.child.stdin?.write(`${trimmed}\n`)
+        current.child.stdin?.write(`${stdinPayload}\n`)
         current.child.stdin?.end()
       } catch (err) {
         return {
@@ -1272,19 +1349,19 @@ export class DesktopLoginSessionManager {
       return settled
     }
 
-    // ACP localhost flow: forward pasted callback URL or bare code directly to local callback server!
+    // ACP localhost flow: forward pasted callback URL or extracted `4/0...` code directly to local callback server!
     let targetUrl: string | undefined
-    if (/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\//i.test(trimmed)) {
-      targetUrl = trimmed
+    if (
+      extracted.kind === 'url' &&
+      /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\//i.test(extracted.value)
+    ) {
+      targetUrl = extracted.value
     } else if (current.redirectUri) {
       const url = new URL(current.redirectUri)
-      const cleaned = trimmed.startsWith('?') ? trimmed.slice(1) : trimmed
-      if (cleaned.includes('code=')) {
-        const params = new URLSearchParams(cleaned)
-        for (const [k, v] of params.entries()) url.searchParams.set(k, v)
-      } else {
-        url.searchParams.set('code', trimmed)
-        if (current.stateParam) url.searchParams.set('state', current.stateParam)
+      const codeToSend = extracted.code ?? extracted.value
+      url.searchParams.set('code', codeToSend)
+      if (extracted.state ?? current.stateParam) {
+        url.searchParams.set('state', (extracted.state ?? current.stateParam)!)
       }
       targetUrl = url.toString()
     }
@@ -2107,8 +2184,8 @@ export function registerDesktopSlashCommand(
               started.authUrl,
               '```',
               '',
-              '2. 在 Google 页面点击允许后，复制页面显示的 **授权码（或完整回调链接）**，回到这里发送：',
-              '`/antigravity-code <粘贴授权码或回调链接>`（或 `/antigravity login <粘贴授权码或回调链接>`）',
+              '2. 在 Google 页面点击允许后，页面会显示一串 **`4/0...` 开头的授权码**（「将此代码粘贴到您的程序中以完成身份验证」），直接点复制后回到这里发送（直接粘整段文字或仅粘 `4/0...` 均可自动识别）：',
+              '`/antigravity-code <粘贴 4/0... 授权码>`（或直接 `/antigravity <粘贴 4/0... 授权码>`）',
               '',
               '（如需无粘贴自动回调，也可在 **插件管理页** 点击「登录 Google 账号」或运行 `/antigravity login --browser`）',
             ].join('\n'),
@@ -2155,7 +2232,7 @@ export function registerDesktopSlashCommand(
       let sub = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase() || 'status'
       let arg = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim()
 
-      // Tolerate "log out" / "log in" / "sign out" / "sign in" with spaces!
+      // Tolerate "log out" / "log in" / "sign out" / "sign in" with spaces, plus direct `4/0...` auth code paste!
       if ((sub === 'log' || sub === 'sign') && /^out\b/i.test(arg)) {
         sub = 'logout'
         arg = arg.replace(/^out\s*/i, '')
@@ -2164,8 +2241,11 @@ export function registerDesktopSlashCommand(
         arg = arg.replace(/^in\s*/i, '')
       } else if (sub === 'sign-out' || sub === 'signout') {
         sub = 'logout'
-      } else if (sub === 'sign-in' || sub === 'signin') {
+      } else if (sub === 'sign-in' || sub === 'signin' || sub === 'code') {
         sub = 'login'
+      } else if (looksLikeOAuthCodeInput(trimmed)) {
+        sub = 'login'
+        arg = trimmed
       }
 
       if (sub === 'status') return handleStatus()
@@ -2206,8 +2286,8 @@ export function registerDesktopSlashCommand(
     })
     registerCmd({
       name: 'antigravity-code',
-      description: 'Complete Google Antigravity login with pasted callback URL or authorization code',
-      input: { hint: '<callback-url-or-code>' },
+      description: 'Complete Google Antigravity login by pasting the 4/0... auth code or callback URL',
+      input: { hint: '<粘贴 4/0... 授权码或回调链接>' },
       handler: ({ rawInput }) => handleLogin(rawInput),
     })
     registerCmd({

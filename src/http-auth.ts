@@ -11,6 +11,7 @@ export const ANTIGRAVITY_OAUTH_CLIENT_ID =
   '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com'
 export const DEFAULT_ANTIGRAVITY_OAUTH_CLIENT_SECRET = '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'
 export const ANTIGRAVITY_OAUTH_REDIRECT_URI = 'http://localhost:8085/callback'
+export const ANTIGRAVITY_OFFICIAL_OOB_REDIRECT_URI = 'https://antigravity.google/oauth-callback'
 export const ANTIGRAVITY_OAUTH_CALLBACK_PORT = 8085
 
 export const ANTIGRAVITY_OAUTH_SCOPES = [
@@ -253,17 +254,22 @@ export function buildAntigravityAuthorizationUrl(state: string, codeChallenge: s
   return `${ANTIGRAVITY_OAUTH_AUTHORIZE_URL}?${query}`
 }
 
+const GOOGLE_OAUTH_CODE_REGEX = /(?:^|[\s"'`<(:=：])((?:4\/0|4%2[fF]0)[A-Za-z0-9._~%+/@-]{8,})(?=$|[\s"'`>)\],;。，])/
+const EMBEDDED_HTTP_URL_REGEX = /https?:\/\/[^\s"'`<>]+/i
+
 export function parseOAuthCallbackInput(rawInput: string): { readonly code: string; readonly state?: string } {
-  const trimmed = rawInput.trim().replace(/^["'`<]+|["'`>]+$/g, '')
+  const raw = rawInput.trim()
+  const trimmed = raw.replace(/^["'`<]+|["'`>]+$/g, '').trim()
   if (!trimmed) {
     throw new Error('OAuth callback URL or authorization code is empty')
   }
 
-  // Case 1: Full URL (e.g. http://localhost:8085/callback?state=...&code=...)
-  if (/^https?:\/\//i.test(trimmed)) {
+  // Case 1: Full URL (either standalone or embedded in pasted instructions)
+  const urlMatch = EMBEDDED_HTTP_URL_REGEX.exec(raw)
+  if (urlMatch) {
     let parsed: URL
     try {
-      parsed = new URL(trimmed)
+      parsed = new URL(urlMatch[0].replace(/["'`>,;。，]+$/, ''))
     } catch (error) {
       throw new Error(`Invalid OAuth callback URL: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -291,7 +297,22 @@ export function parseOAuthCallbackInput(rawInput: string): { readonly code: stri
     }
   }
 
-  // Case 3: Bare authorization code
+  // Case 3: Google OAuth `4/0...` (or URL-encoded `4%2F0...`) authorization code,
+  // even when pasted along with Google's "Paste this code into your application..." / 中文提示文案.
+  const codeMatch = GOOGLE_OAUTH_CODE_REGEX.exec(raw)
+  if (codeMatch?.[1]) {
+    let extracted = codeMatch[1].trim()
+    if (/^4%2[fF]0/.test(extracted)) {
+      try {
+        extracted = decodeURIComponent(extracted)
+      } catch {
+        extracted = extracted.replace(/^4%2[fF]0/, '4/0')
+      }
+    }
+    return { code: extracted }
+  }
+
+  // Case 4: Bare authorization code
   return { code: trimmed }
 }
 
@@ -446,7 +467,12 @@ export class AntigravityHttpAuthManager {
     const state = base64UrlEncode(randomBytes(32))
     const codeVerifier = base64UrlEncode(randomBytes(32))
     const codeChallenge = base64UrlEncode(createHash('sha256').update(codeVerifier).digest())
-    const redirectUri = ANTIGRAVITY_OAUTH_REDIRECT_URI
+    // On HarmonyOS / mobile (no loopback listener), use Google's official Antigravity OAuth callback
+    // page (`https://antigravity.google/oauth-callback`), which renders a clean one-tap Copy box for
+    // the `4/0...` authorization code instead of a browser "connection refused" error page.
+    const redirectUri = enableLoopback
+      ? ANTIGRAVITY_OAUTH_REDIRECT_URI
+      : ANTIGRAVITY_OFFICIAL_OOB_REDIRECT_URI
 
     savePendingHttpOAuthSession(this.options.isolatedDir, {
       state,

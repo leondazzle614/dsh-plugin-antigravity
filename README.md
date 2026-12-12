@@ -4,8 +4,8 @@ DeepSeek Harness (`dsh`) 的 Google Antigravity 插件仓库。从 `v0.4.0` 起�
 
 | 发行版 | 包名 / Release Tag | 运行方式 | 运行时依赖 | 适用平台 |
 | --- | --- | --- | --- | --- |
-| **鸿蒙 DSH Go 专用版** | `dsh-plugin-antigravity-harmonyos`<br>`v0.4.1-harmonyos` | 100% 纯 JS 直连 Google Cloud Code HTTPS，无需 CLI 二进制 | **0 依赖** (`"dependencies": {}`) | 鸿蒙 HarmonyOS DSH Go (`openharmony/arm64`) |
-| **DSH Desktop 桌面专用版** | `dsh-plugin-antigravity-desktop`<br>`v0.4.1-desktop` | 官方原生 `antigravity acp` CLI + 插件管理页自助浏览器登录 + 一键 CLI 版本更新 | `@agentclientprotocol/sdk`, `zod` | macOS / Windows / Linux (DSH Desktop / CLI / Web) |
+| **鸿蒙 DSH Go 专用版** | `dsh-plugin-antigravity-harmonyos`<br>`v0.4.2-harmonyos` | 100% 纯 JS 直连 Google Cloud Code HTTPS，无需 CLI 二进制 | **0 依赖** (`"dependencies": {}`) | 鸿蒙 HarmonyOS DSH Go (`openharmony/arm64`) |
+| **DSH Desktop 桌面专用版** | `dsh-plugin-antigravity-desktop`<br>`v0.4.2-desktop` | 官方原生 `antigravity acp` CLI + 插件管理页自助浏览器登录 + 一键 CLI 版本更新 | `@agentclientprotocol/sdk`, `zod` | macOS / Windows / Linux (DSH Desktop / CLI / Web) |
 
 > 两个发行版均兼容 DSH `>=0.2.2-rc.1 <0.3.0`，零 `postinstall` 脚本、零原生 C++ addon。
 
@@ -22,7 +22,7 @@ DeepSeek Harness (`dsh`) 的 Google Antigravity 插件仓库。从 `v0.4.0` 起�
 
 ### 安装与使用（Desktop）
 
-1. 从 GitHub Releases 的 **`v0.4.1-desktop`** 下载 `dsh-plugin-antigravity-desktop-0.4.1.tgz`。
+1. 从 GitHub Releases 的 **`v0.4.2-desktop`** 下载 `dsh-plugin-antigravity-desktop-0.4.2.tgz`。
 2. 打开 DSH Desktop → 侧边栏 **插件（Plugins）** → **添加插件** → **安装第三方插件**，选择 `.tgz` 包（或自建 npm 源中的 `dsh-plugin-antigravity-desktop`）并启用。
 3. 在同一插件管理页点击 **登录 Google 账号**，按浏览器提示完成授权；后续随时在同一页面点击 **更新 Antigravity CLI** 升级 CLI 版本。
 4. 对话内输入 `/logout`、`/login`、`/status`、`/update` 可在下拉菜单一键点选 `/antigravity-logout`、`/antigravity-login`、`/antigravity-code`、`/antigravity-status`、`/antigravity-update`、`/antigravity-models`（且 `/antigravity-login` 1 秒内立即输出完整可点击授权链接，绝不卡死）。
@@ -39,12 +39,13 @@ DeepSeek Harness (`dsh`) 的 Google Antigravity 插件仓库。从 `v0.4.0` 起�
 
 ### 安装与使用（HarmonyOS DSH Go）
 
-1. 从 GitHub Releases 的 **`v0.4.1-harmonyos`** 下载 `dsh-plugin-antigravity-harmonyos-0.4.1.tgz` 并安装启用。
-2. 在任意对话发送 **`/antigravity-login`**（或 `/antigravity login`）获取 Google 授权短链接（或完整链接代码块）。
-3. 在系统浏览器中完成授权，跳转到 `http://localhost:8085/callback?...` 后复制地址栏完整链接，回到对话发送：
+1. 从 GitHub Releases 的 **`v0.4.2-harmonyos`** 下载 `dsh-plugin-antigravity-harmonyos-0.4.2.tgz` 并安装启用。
+2. 在任意对话发送 **`/antigravity-login`**（或 `/antigravity login`）获取 Google 授权链接。
+3. 在系统浏览器中完成授权，Google 官方页面 (`https://antigravity.google/oauth-callback`) 会显示「将此代码粘贴到您的程序中以完成身份验证」及一串 **`4/0...`** 授权码，点击复制后回到对话发送：
    ```
-   /antigravity-code <回调链接>
+   /antigravity-code <粘贴 4/0... 授权码>
    ```
+   （或直接发送 `/antigravity <粘贴 4/0... 授权码>`，连同提示文字整段粘贴也能自动提取 `4/0...`！）
 4. 发送 **`/antigravity-models`** 刷新实时模型与配额，在模型选择器中切换到 Antigravity 模型即可使用；随时可用 **`/antigravity-logout`** 退出登录。
 
 ---

@@ -357,8 +357,16 @@ export function registerHarmonyOsSlashCommand(
           arg = arg.replace(/^in\s*/i, '')
         } else if (sub === 'sign-out' || sub === 'signout') {
           sub = 'logout'
-        } else if (sub === 'sign-in' || sub === 'signin') {
+        } else if (sub === 'sign-in' || sub === 'signin' || sub === 'code') {
           sub = 'login'
+        } else if (
+          /(?:^|[\s"'`<(:=：])(?:4\/0|4%2[fF]0)[A-Za-z0-9._~%+/@-]{8,}/.test(trimmed) ||
+          /https?:\/\/(?:antigravity\.google\/oauth-callback|localhost(?::\d+)?\/|127\.0\.0\.1(?::\d+)?\/)/i.test(trimmed) ||
+          /(?:^|[?&])code=/.test(trimmed)
+        ) {
+          // User pasted a `4/0...` auth code (or official callback URL / prompt text) directly after `/antigravity`
+          sub = 'login'
+          arg = trimmed
         }
 
         if (sub === 'status') {
@@ -536,9 +544,9 @@ export function registerHarmonyOsSlashCommand(
               '```',
               '',
               flow.loopbackListening
-                ? '2. 授权完成后若提示「登录成功」即自动完成；否则复制浏览器地址栏的 http://localhost:8085/callback?... 链接发送：'
-                : '2. 点击 Google 页面上的「允许 / 确定」后，浏览器会立刻跳转到 http://localhost:8085/callback?state=...&code=... 并提示「无法访问此网站」（属正常现象）。直接复制地址栏里的完整链接，回到这里发送：',
-              '/antigravity-code <粘贴回调链接或授权码>（或 /antigravity login <粘贴回调链接或授权码>）',
+                ? '2. 授权完成后若提示「登录成功」即自动完成；否则复制页面中的 `4/0...` 授权码或回调链接发送：'
+                : '2. 点击 Google 页面上的「允许 / 确定」后，页面会自动跳转到 Google Antigravity 官方验证页（「将此代码粘贴到您的程序中以完成身份验证」），点击复制按钮复制 `4/0...` 开头的授权码，回到这里发送：',
+              '/antigravity-code <粘贴 4/0... 授权码>（或直接发送 /antigravity <粘贴 4/0... 授权码>）',
               '',
               '（如已有 refresh_token，也可直接发送：/antigravity login --refresh-token <token>）',
             ]
@@ -583,8 +591,8 @@ export function registerHarmonyOsSlashCommand(
     })
     registerCmd({
       name: 'antigravity-code',
-      description: 'Complete Google Antigravity login with callback URL, auth code, or --refresh-token',
-      input: { hint: '<callback-url | auth-code | --refresh-token <token>>' },
+      description: 'Complete Google Antigravity login by pasting the 4/0... auth code or callback URL',
+      input: { hint: '<粘贴 4/0... 授权码或回调链接>' },
       handler: ({ rawInput }) => dispatch(`login ${rawInput}`),
     })
     registerCmd({
