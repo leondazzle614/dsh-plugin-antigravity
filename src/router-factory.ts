@@ -72,6 +72,16 @@ export class AntigravityAgentRouter {
     return entry.controller.dispose()
   }
 
+  /**
+   * Recycles all active `antigravity acp` child processes (e.g. after sign-in, sign-out, or
+   * CLI version upgrade) without detaching the router from live or future agents.
+   */
+  async resetConnections(): Promise<void> {
+    if (this.disposed) return
+    const list = [...this.activeEntries]
+    await Promise.allSettled(list.map((entry) => entry.controller.resetConnection()))
+  }
+
   async disposeAll(): Promise<void> {
     if (this.disposed) return
     this.disposed = true

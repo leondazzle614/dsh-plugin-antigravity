@@ -1615,6 +1615,21 @@ export class AgyAcpAgentController {
     })
   }
 
+  /**
+   * Recycles the underlying `antigravity acp` child process (for example after sign-in,
+   * sign-out, or CLI version update) while keeping this controller hooked to the live Agent.
+   */
+  async resetConnection(): Promise<void> {
+    if (this.disposed) return
+    const conn = this.connection
+    this.connection = undefined
+    this.acpSessionId = undefined
+    this.acpCwd = undefined
+    if (conn) {
+      await conn.dispose().catch(() => {})
+    }
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true

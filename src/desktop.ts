@@ -5,13 +5,17 @@ import { AgyAcpConnection, type AgyClientCallbacks, type AgySpawnOptions } from 
 import { AgyAcpAgentController, type AntigravityDriverDeps } from './acp-agent-driver.js'
 import {
   AcpSessionStore,
+  DesktopLoginSessionManager,
   buildAntigravityEnv,
   clearStoredDesktopCredentials,
   hasStoredDesktopCredentials,
+  openUrlInSystemBrowser,
+  probeAntigravityAuthStatus,
   registerDesktopCliAccount,
   registerDesktopSlashCommand,
   resolveIsolatedGeminiDir,
   runAntigravityLogin,
+  runAntigravityLogout,
   syncUserGeminiCustomizations,
 } from './desktop-auth.js'
 import {
@@ -107,7 +111,7 @@ export function apply(ctx: Context, rawConfig: Partial<AntigravityPluginConfig>)
     'antigravity-desktop: dispose ACP controllers',
   )
 
-  const invalidateControllers = (): Promise<void> => router.disposeAll()
+  const invalidateControllers = (): Promise<void> => router.resetConnections()
 
   router.attachToHost()
   registerDesktopCliAccount(ctx, name, dshHome, config, isolatedDir, invalidateControllers)
@@ -123,6 +127,7 @@ export {
   AntigravityRouterFactory,
   AcpSessionStore,
   DEFAULT_ANTIGRAVITY_MODELS,
+  DesktopLoginSessionManager,
   buildAntigravityEnv,
   checkAntigravityUpdate,
   clearStoredDesktopCredentials,
@@ -130,9 +135,12 @@ export {
   findAntigravityBinary,
   hasStoredDesktopCredentials,
   installAntigravityBinary,
+  openUrlInSystemBrowser,
+  probeAntigravityAuthStatus,
   probeAntigravityVersion,
   resolveIsolatedGeminiDir,
   runAntigravityLogin,
+  runAntigravityLogout,
   syncUserGeminiCustomizations,
   updateAntigravityBinary,
 }

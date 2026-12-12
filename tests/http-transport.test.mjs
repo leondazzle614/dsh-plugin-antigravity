@@ -596,15 +596,15 @@ test('AntigravityHttpClient supports direct gemini-api-key mode and /antigravity
     assert.equal(asm.finish.kind, 'stop')
     assert.equal(asm.blocks()[0]?.text, 'Hello from Gemini v1beta!')
 
-    // Test `/antigravity` command registration in HTTP mode
-    let registeredHandler
+    // Test `/antigravity` + shortcut commands registration in HTTP mode
+    const registeredHandlers = new Map()
     const fakeCtx = {
       inject(deps, cb) {
         if (deps.includes('commands')) {
           cb({
             commands: {
               register(def) {
-                registeredHandler = def.handler
+                registeredHandlers.set(def.name, def.handler)
                 return () => {}
               },
             },
@@ -619,7 +619,10 @@ test('AntigravityHttpClient supports direct gemini-api-key mode and /antigravity
       catalog,
       refreshModels: async () => ({}),
     })
+    const registeredHandler = registeredHandlers.get('antigravity')
     assert.ok(registeredHandler)
+    assert.ok(registeredHandlers.get('antigravity-logout'))
+    assert.ok(registeredHandlers.get('antigravity-login'))
 
     const statusRes = await registeredHandler({ rawInput: 'status' })
     assert.equal(statusRes.kind, 'success')

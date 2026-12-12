@@ -108,15 +108,17 @@ function buildHarmonyOsReadme(version) {
    \`\`\`
 4. 发送 \`/antigravity models\` 刷新模型与配额，随后在模型选择器中切换到 **Antigravity** 模型即可对话。
 
-### 常用指令
+### 常用指令（输入 \`/\` 可直接在下拉栏搜索点选）
 
 | 指令 | 说明 |
 | --- | --- |
-| \`/antigravity status\` | 查看当前登录状态、账号与套餐 |
-| \`/antigravity login\` | 发起 Google OAuth 登录 |
-| \`/antigravity models\` | 刷新实时可用模型列表与剩余配额 |
-| \`/antigravity probe [model \\| --last]\` | 连通性与 429 诊断 |
-| \`/antigravity logout\` | 清除本地 OAuth 凭据 |
+| \`/antigravity-status\` | 查看当前登录状态、账号与套餐 |
+| \`/antigravity-login\` | 一键发起 Google OAuth 登录并立即输出授权链接 |
+| \`/antigravity-code <回调链接或授权码>\` | 提交浏览器跳转后的回调链接或授权码完成登录 |
+| \`/antigravity-models\` | 刷新实时可用模型列表与剩余配额 |
+| \`/antigravity-probe\` | 连通性与 429 诊断 |
+| \`/antigravity-logout\` | 清除本地 OAuth 凭据并退出登录 |
+| \`/antigravity <子命令>\` | 兼容完整入口（\`status \\| login \\| models \\| probe \\| logout\`） |
 `
 }
 
@@ -137,15 +139,17 @@ function buildDesktopReadme(version) {
 2. 点击 **登录 Google 账号**：如尚未安装 CLI 将自动下载官方最新版，随后弹出系统浏览器完成 Google 授权，授权后页面自动切换为 **已连接**。
 3. 页面同时展示当前 CLI 版本与官方最新版；有新版本时直接点击 **更新 CLI 到 vX.Y.Z** 即可一键升级并自动切换。
 
-### 方式二：对话内斜杠指令
+### 方式二：对话内斜杠指令（输入 \`/logout\`、\`/login\`、\`/status\`、\`/update\` 即可在下拉栏直接搜索点选）
 
 | 指令 | 说明 |
 | --- | --- |
-| \`/antigravity status\` | 查看 CLI 安装路径、当前/最新版本与登录状态 |
-| \`/antigravity login\` | 拉起浏览器完成 Google 授权登录（自动回调、不卡顿） |
-| \`/antigravity update\` | 检查并一键更新官方 Antigravity CLI 到最新版本 |
-| \`/antigravity models\` | 查看当前已发现的 Antigravity 模型 |
-| \`/antigravity logout\` | 清除隔离目录中的本地登录凭据 |
+| \`/antigravity-status\` | 检查 CLI 安装路径、当前/最新版本与真实 ACP 登录状态 |
+| \`/antigravity-login\` | 1 秒内立即返回完整可点击 Google 授权链接并拉起浏览器（绝不卡死） |
+| \`/antigravity-code <授权码或回调链接>\` | 提交手动模式或远端环境复制的授权码/回调链接完成登录 |
+| \`/antigravity-logout\` | 调用官方 ACP \`logout\` 清除本地及系统钥匙串凭据（不破坏路由） |
+| \`/antigravity-update\` | 检查并一键更新官方 Antigravity CLI 到最新版本 |
+| \`/antigravity-models\` | 查看当前已发现的 Antigravity 模型 |
+| \`/antigravity <子命令>\` | 兼容完整入口（\`status \\| login [--manual \\| --browser \\| <code/url>] \\| update \\| models \\| logout\`） |
 `
 }
 
@@ -371,6 +375,7 @@ export function packAllEditions() {
   const rootTsconfig = JSON.parse(readFileSync(resolve(ROOT_DIR, 'tsconfig.json'), 'utf8'))
   const specs = createEditionSpecs(rootPkg)
 
+  rmSync(OUT_DIR, { recursive: true, force: true })
   mkdirSync(OUT_DIR, { recursive: true })
   rmSync(STAGING_ROOT, { recursive: true, force: true })
   mkdirSync(STAGING_ROOT, { recursive: true })

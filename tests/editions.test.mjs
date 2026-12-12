@@ -9,7 +9,13 @@ import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { packAllEditions, readTarballEntries } from '../scripts/pack-editions.mjs'
 import { createRegistryServer } from '../scripts/npm-registry-server.mjs'
-import { buildAntigravityEnv, runAntigravityLogin } from '../lib/desktop-auth.js'
+import {
+  DesktopLoginSessionManager,
+  buildAntigravityEnv,
+  probeAntigravityAuthStatus,
+  runAntigravityLogin,
+  runAntigravityLogout,
+} from '../lib/desktop-auth.js'
 import {
   checkAntigravityUpdate,
   managedToolsDir,
@@ -139,11 +145,27 @@ test('HarmonyOS dedicated tarball has zero runtime npm deps, no ACP code, and lo
     assert.equal(mock.registeredCliAccounts[0].packageName, 'dsh-plugin-antigravity-harmonyos')
     assert.equal(mock.registeredCliAccounts[0].prepare.ready(), false)
 
-    assert.equal(mock.registeredCommands.length, 1)
-    const statusRes = await mock.registeredCommands[0].handler({ rawInput: 'status' })
+    const cmdNames = mock.registeredCommands.map((c) => c.name).sort()
+    assert.deepEqual(cmdNames, [
+      'antigravity',
+      'antigravity-code',
+      'antigravity-login',
+      'antigravity-logout',
+      'antigravity-models',
+      'antigravity-probe',
+      'antigravity-status',
+    ])
+    const statusCmd = mock.registeredCommands.find((c) => c.name === 'antigravity-status')
+    const statusRes = await statusCmd.handler({ rawInput: '' })
     assert.equal(statusRes.kind, 'success')
     assert.match(statusRes.text, /HarmonyOS Edition/)
     assert.match(statusRes.text, /zero npm runtime deps/)
+
+    const logoutCmd = mock.registeredCommands.find((c) => c.name === 'antigravity-logout')
+    assert.equal(logoutCmd.input, undefined)
+    const logoutRes = await logoutCmd.handler({ rawInput: '' })
+    assert.equal(logoutRes.kind, 'success')
+    assert.match(logoutRes.text, /Cleared Antigravity credentials/)
   } finally {
     rmSync(extractDir, { recursive: true, force: true })
   }
@@ -230,10 +252,36 @@ test('Desktop dedicated tarball has zero HarmonyOS HTTP/secret code, binds Plugi
     assert.equal(authDisplay.buttons.some((b) => b.command.kind === 'open'), true)
     assert.equal(authDisplay.buttons.some((b) => b.command.kind === 'cancel'), true)
 
-    assert.equal(mock.registeredCommands.length, 1)
-    const modelsRes = await mock.registeredCommands[0].handler({ rawInput: 'models' })
+    const cmdNames = mock.registeredCommands.map((c) => c.name).sort()
+    assert.deepEqual(cmdNames, [
+      'antigravity',
+      'antigravity-code',
+      'antigravity-login',
+      'antigravity-logout',
+      'antigravity-models',
+      'antigravity-status',
+      'antigravity-update',
+    ])
+    const modelsCmd = mock.registeredCommands.find((c) => c.name === 'antigravity-models')
+    assert.equal(modelsCmd.input, undefined)
+    const modelsRes = await modelsCmd.handler({ rawInput: '' })
     assert.equal(modelsRes.kind, 'success')
     assert.match(modelsRes.text, /Antigravity Desktop models/)
+
+    // Verify 1-click bare /antigravity-logout and /antigravity-login commands exist without blocking input requirement
+    const logoutCmd = mock.registeredCommands.find((c) => c.name === 'antigravity-logout')
+    const loginCmd = mock.registeredCommands.find((c) => c.name === 'antigravity-login')
+    assert.equal(logoutCmd.input, undefined)
+    assert.equal(loginCmd.input, undefined)
+    const logoutRes = await logoutCmd.handler({ rawInput: '' })
+    assert.equal(logoutRes.kind, 'success')
+    assert.match(logoutRes.text, /已退出 Google Antigravity 登录/)
+
+    // Also verify `/antigravity log out` with space works!
+    const rootCmd = mock.registeredCommands.find((c) => c.name === 'antigravity')
+    const spacedLogout = await rootCmd.handler({ rawInput: 'log out' })
+    assert.equal(spacedLogout.kind, 'success')
+    assert.match(spacedLogout.text, /已退出 Google Antigravity 登录/)
   } finally {
     rmSync(extractDir, { recursive: true, force: true })
   }
@@ -366,13 +414,14 @@ test('runAntigravityLogin completes Desktop OAuth via ACP JSON-RPC authenticate 
     )
     chmodSync(fakeBin, 0o755)
 
-    // Verify allowBrowserAuth strips SSH vars while preserving AGY_ACP_FORCE_FILE_STORAGE
+    // Verify allowBrowserAuth strips SSH vars while setting real AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
     const loginEnv = buildAntigravityEnv({
       isolatedDir,
       authMethod: 'oauth-personal',
       allowBrowserAuth: true,
       baseEnv: { PATH: '/usr/bin', SSH_CONNECTION: '1.2.3.4 1 2 22', SSH_TTY: '/dev/pts/0' },
     })
+    assert.equal(loginEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1')
     assert.equal(loginEnv.AGY_ACP_FORCE_FILE_STORAGE, '1')
     assert.equal(loginEnv.SSH_CONNECTION, undefined)
     assert.equal(loginEnv.SSH_TTY, undefined)
@@ -435,6 +484,121 @@ test(
       assert.equal(result.exitCode, null)
       assert.ok(elapsedMs < 10_000, `Expected fast OAuth URL emission + cancel, took ${elapsedMs}ms`)
     } finally {
+      rmSync(workDir, { recursive: true, force: true })
+    }
+  },
+)
+
+test('DesktopLoginSessionManager manual flow emits authUrl immediately and completes via stdin code', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'dsh-agy-manual-login-'))
+  try {
+    const isolatedDir = join(workDir, 'isolated')
+    const fakeBin = join(workDir, 'fake-login-cli.mjs')
+    const expectedUrl =
+      'https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=abc'
+
+    writeFileSync(
+      fakeBin,
+      [
+        `#!${process.execPath}`,
+        "import { mkdirSync, writeFileSync } from 'node:fs'",
+        "import { join } from 'node:path'",
+        "import readline from 'node:readline'",
+        `process.stdout.write("Open this link in a browser:\\n\\n  ${expectedUrl}\\n\\nPaste code:\\n")`,
+        'const rl = readline.createInterface({ input: process.stdin })',
+        'rl.once("line", (code) => {',
+        '  if (code.trim() !== "4/0A-test-code") { console.error("Bad code"); process.exit(2) }',
+        '  mkdirSync(join(process.env.GEMINI_HOME, "antigravity"), { recursive: true })',
+        '  writeFileSync(join(process.env.GEMINI_HOME, "antigravity", "acp_token.json"), "{\\"ok\\":true}")',
+        '  process.exit(0)',
+        '})',
+      ].join('\n'),
+      'utf8',
+    )
+    chmodSync(fakeBin, 0o755)
+
+    const mgr = new DesktopLoginSessionManager()
+    let completedHookCalled = false
+    const started = await mgr.start({
+      binaryPath: fakeBin,
+      isolatedDir,
+      appDataDir: 'antigravity',
+      authMethod: 'oauth-personal',
+      mode: 'manual',
+      openBrowser: false,
+      onCompleted: () => {
+        completedHookCalled = true
+      },
+    })
+    assert.equal(started.status, 'pending')
+    assert.equal(started.authUrl, expectedUrl)
+    assert.equal(mgr.hasPending(), true)
+
+    const done = await mgr.completeWithInput('4/0A-test-code')
+    assert.equal(done.ok, true)
+    assert.equal(mgr.hasPending(), false)
+    assert.equal(completedHookCalled, true)
+    assert.equal(existsSync(join(isolatedDir, 'antigravity', 'acp_token.json')), true)
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test(
+  'Live real Antigravity CLI 1.5.25 supports read-only session/list auth probe, RPC logout, and instant chat login URL',
+  { skip: !existsSync(REAL_ANTIGRAVITY_BIN) },
+  async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'dsh-agy-live-v041-'))
+    const isolatedDir = join(workDir, 'isolated')
+    const mgr = new DesktopLoginSessionManager()
+    try {
+      // 1. Authoritative read-only auth probe on clean dir -> false in <3s
+      const authed = await probeAntigravityAuthStatus({
+        binaryPath: REAL_ANTIGRAVITY_BIN,
+        isolatedDir,
+        appDataDir: 'antigravity',
+        authMethod: 'oauth-personal',
+      })
+      assert.equal(authed, false)
+
+      // 2. Real ACP JSON-RPC logout succeeds cleanly
+      const logoutRes = await runAntigravityLogout({
+        binaryPath: REAL_ANTIGRAVITY_BIN,
+        isolatedDir,
+        appDataDir: 'antigravity',
+        authMethod: 'oauth-personal',
+      })
+      assert.equal(logoutRes.rpcSucceeded, true)
+
+      // 3. Instant non-blocking chat login (ACP mode) returns real Google OAuth URL in <5s
+      const t0 = Date.now()
+      const acpStarted = await mgr.start({
+        binaryPath: REAL_ANTIGRAVITY_BIN,
+        isolatedDir,
+        appDataDir: 'antigravity',
+        authMethod: 'oauth-personal',
+        mode: 'acp',
+        openBrowser: false,
+      })
+      assert.equal(acpStarted.status, 'pending')
+      assert.match(acpStarted.authUrl ?? '', /^https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?/)
+      assert.ok(Date.now() - t0 < 5_000)
+
+      // 4. Instant non-blocking chat login (manual `--login` mode) also returns real Google OAuth URL in <5s
+      const t1 = Date.now()
+      const manualStarted = await mgr.start({
+        binaryPath: REAL_ANTIGRAVITY_BIN,
+        isolatedDir,
+        appDataDir: 'antigravity',
+        authMethod: 'oauth-personal',
+        mode: 'manual',
+        openBrowser: false,
+      })
+      assert.equal(manualStarted.status, 'pending')
+      assert.match(manualStarted.authUrl ?? '', /^https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?/)
+      assert.ok(Date.now() - t1 < 5_000)
+    } finally {
+      mgr.cancelPending()
       rmSync(workDir, { recursive: true, force: true })
     }
   },

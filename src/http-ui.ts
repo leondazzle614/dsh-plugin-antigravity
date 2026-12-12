@@ -343,15 +343,23 @@ export function registerHarmonyOsSlashCommand(
       callback: (cmdCtx: Context & { commands: HostCommandRegistry }) => void,
     ) => void
   }).inject(['commands'], (cmdCtx) => {
-    cmdCtx.commands.register({
-      name: 'antigravity',
-      description: 'Manage Google Antigravity (HarmonyOS edition): status, login, models, probe, logout',
-      input: { hint: 'status | login [callback-url | --refresh-token <token>] | models | probe [model | --last] | logout' },
-      handler: async ({ rawInput }) => {
+    const dispatch = async (rawInput: string): Promise<HostCommandResult> => {
         const trimmed = rawInput.trim()
         const spaceIdx = trimmed.search(/\s/)
-        const sub = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase() || 'status'
-        const arg = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim()
+        let sub = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase() || 'status'
+        let arg = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim()
+
+        if ((sub === 'log' || sub === 'sign') && /^out\b/i.test(arg)) {
+          sub = 'logout'
+          arg = arg.replace(/^out\s*/i, '')
+        } else if ((sub === 'log' || sub === 'sign') && /^in\b/i.test(arg)) {
+          sub = 'login'
+          arg = arg.replace(/^in\s*/i, '')
+        } else if (sub === 'sign-out' || sub === 'signout') {
+          sub = 'logout'
+        } else if (sub === 'sign-in' || sub === 'signin') {
+          sub = 'login'
+        }
 
         if (sub === 'status') {
           const stored = loadStoredHttpCredentials(isolatedDir)
@@ -530,7 +538,7 @@ export function registerHarmonyOsSlashCommand(
               flow.loopbackListening
                 ? '2. 授权完成后若提示「登录成功」即自动完成；否则复制浏览器地址栏的 http://localhost:8085/callback?... 链接发送：'
                 : '2. 点击 Google 页面上的「允许 / 确定」后，浏览器会立刻跳转到 http://localhost:8085/callback?state=...&code=... 并提示「无法访问此网站」（属正常现象）。直接复制地址栏里的完整链接，回到这里发送：',
-              '/antigravity login <粘贴回调链接或授权码>',
+              '/antigravity-code <粘贴回调链接或授权码>（或 /antigravity login <粘贴回调链接或授权码>）',
               '',
               '（如已有 refresh_token，也可直接发送：/antigravity login --refresh-token <token>）',
             ]
@@ -547,7 +555,52 @@ export function registerHarmonyOsSlashCommand(
           kind: 'error',
           text: `Unknown subcommand "${sub}". Usage: /antigravity [status|login|models|probe|logout]`,
         }
-      },
+    }
+
+    const registerCmd = (def: Parameters<HostCommandRegistry['register']>[0]): void => {
+      if (typeof cmdCtx.effect === 'function') {
+        cmdCtx.effect(() => cmdCtx.commands.register(def), `antigravity-harmonyos: /${def.name}`)
+      } else {
+        cmdCtx.commands.register(def)
+      }
+    }
+
+    registerCmd({
+      name: 'antigravity',
+      description: 'Manage Google Antigravity (HarmonyOS edition): status, login, models, probe, logout',
+      input: { hint: 'status | login [callback-url | --refresh-token <token>] | models | probe [model | --last] | logout' },
+      handler: ({ rawInput }) => dispatch(rawInput),
+    })
+    registerCmd({
+      name: 'antigravity-status',
+      description: 'Check Google Antigravity sign-in status (HarmonyOS pure-JS HTTPS)',
+      handler: () => dispatch('status'),
+    })
+    registerCmd({
+      name: 'antigravity-login',
+      description: 'Start Google Antigravity OAuth login and get clickable sign-in link',
+      handler: () => dispatch('login'),
+    })
+    registerCmd({
+      name: 'antigravity-code',
+      description: 'Complete Google Antigravity login with callback URL, auth code, or --refresh-token',
+      input: { hint: '<callback-url | auth-code | --refresh-token <token>>' },
+      handler: ({ rawInput }) => dispatch(`login ${rawInput}`),
+    })
+    registerCmd({
+      name: 'antigravity-logout',
+      description: 'Sign out of Google Antigravity and clear stored OAuth credentials',
+      handler: () => dispatch('logout'),
+    })
+    registerCmd({
+      name: 'antigravity-models',
+      description: 'Refresh live Google Antigravity models and remaining quota',
+      handler: () => dispatch('models'),
+    })
+    registerCmd({
+      name: 'antigravity-probe',
+      description: 'Diagnose Google Antigravity Cloud Code HTTPS endpoints and last failure',
+      handler: () => dispatch('probe'),
     })
   })
 }

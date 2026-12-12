@@ -234,7 +234,7 @@ export function apply(ctx: Context, rawConfig: Partial<AntigravityPluginConfig>)
     httpClient,
     catalog,
     refreshModels,
-    onStateInvalidated: () => router.disposeAll(),
+    onStateInvalidated: () => router.resetConnections(),
   }
 
   registerAntigravityCliAccount(ctx, dshHome, config, isolatedDir, httpIntegration)
