@@ -481,3 +481,70 @@ export async function ensureAntigravityBinary(options: EnsureBinaryOptions): Pro
   }
   return installAntigravityBinary(options.dshHome, options.signal)
 }
+
+export interface AntigravityUpdateStatus {
+  readonly binaryPath?: string
+  readonly installedVersion?: string
+  readonly latestVersion?: string
+  readonly updateAvailable: boolean
+  readonly manifest?: AntigravityReleaseManifest
+}
+
+export async function checkAntigravityUpdate(
+  options: ResolveBinaryOptions & {
+    readonly signal?: AbortSignal
+    readonly fetchManifestFn?: typeof fetchAntigravityManifest
+    readonly spec?: AntigravityPlatformSpec
+  },
+): Promise<AntigravityUpdateStatus> {
+  const binaryPath = findAntigravityBinary(options)
+  const installedVersion = binaryPath ? await probeAntigravityVersion(binaryPath, options.signal) : undefined
+  const spec = options.spec ?? tryResolveAntigravityPlatform()
+  if (!spec) {
+    return { binaryPath, installedVersion, updateAvailable: false }
+  }
+  const fetchManifest = options.fetchManifestFn ?? fetchAntigravityManifest
+  const manifest = await fetchManifest(spec.manifestName, options.signal)
+  const updateAvailable = !installedVersion || compareSemver(manifest.version, installedVersion) > 0
+  return {
+    binaryPath,
+    installedVersion,
+    latestVersion: manifest.version,
+    updateAvailable,
+    manifest,
+  }
+}
+
+export interface AntigravityUpdateResult {
+  readonly binaryPath: string
+  readonly previousVersion?: string
+  readonly version: string
+  readonly updated: boolean
+}
+
+export async function updateAntigravityBinary(
+  dshHome: string,
+  options?: {
+    readonly explicitPath?: string
+    readonly signal?: AbortSignal
+    readonly fetchManifestFn?: typeof fetchAntigravityManifest
+    readonly spec?: AntigravityPlatformSpec
+  },
+): Promise<AntigravityUpdateResult> {
+  const spec = options?.spec ?? resolveAntigravityPlatform()
+  const existingBin = findAntigravityBinary({ dshHome, explicitPath: options?.explicitPath })
+  const previousVersion = existingBin ? await probeAntigravityVersion(existingBin, options?.signal) : undefined
+  const fetchManifest = options?.fetchManifestFn ?? fetchAntigravityManifest
+  const binaryPath = await installAntigravityBinary(dshHome, options?.signal, fetchManifest, spec)
+  const dirVersion = basename(dirname(binaryPath))
+  const version =
+    (await probeAntigravityVersion(binaryPath, options?.signal)) ??
+    (/^\d+\.\d+\.\d+/.test(dirVersion) ? dirVersion : (await fetchManifest(spec.manifestName, options?.signal)).version)
+  const updated = !previousVersion || compareSemver(version, previousVersion) > 0 || binaryPath !== existingBin
+  return {
+    binaryPath,
+    previousVersion,
+    version,
+    updated,
+  }
+}

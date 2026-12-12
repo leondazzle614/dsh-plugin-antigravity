@@ -18,11 +18,11 @@
  */
 
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import { networkInterfaces } from 'node:os'
-import { dirname, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 
@@ -37,7 +37,8 @@ const UPSTREAM_TARBALL_ORIGINS = [
 ]
 
 /**
- * Count regular files and total unpacked bytes from a gzipped tar archive.
+ * Count regular files, total unpacked bytes, and optionally extract embedded package.json/README.md
+ * from a gzipped tar archive.
  * @param {Buffer} tgzBuffer
  */
 export function inspectTarballStats(tgzBuffer) {
@@ -45,6 +46,10 @@ export function inspectTarballStats(tgzBuffer) {
   let offset = 0
   let fileCount = 0
   let unpackedSize = 0
+  let embeddedManifestText = ''
+  let embeddedReadmeText = ''
+  let pendingLongName = null
+
   while (offset + 512 <= tar.length) {
     const header = tar.subarray(offset, offset + 512)
     let allZero = true
@@ -56,18 +61,74 @@ export function inspectTarballStats(tgzBuffer) {
     }
     if (allZero) break
 
+    const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '')
+    const prefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '')
+    const fullName = pendingLongName ?? (prefix ? `${prefix}/${rawName}` : rawName)
+    pendingLongName = null
+
     const sizeField = header.subarray(124, 136).toString('utf8').replace(/\0.*$/, '').trim()
     const size = sizeField ? Number.parseInt(sizeField, 8) : 0
+    const safeSize = Number.isFinite(size) && size > 0 ? size : 0
     const typeFlag = header[156]
-    // Regular file: '0' (0x30) or '\0' (0x00)
-    if ((typeFlag === 0x30 || typeFlag === 0x00) && Number.isFinite(size) && size >= 0) {
+    const dataStart = offset + 512
+
+    if (typeFlag === 0x4c /* 'L' */) {
+      pendingLongName = tar.subarray(dataStart, dataStart + safeSize).toString('utf8').replace(/\0.*$/, '')
+    } else if ((typeFlag === 0x30 || typeFlag === 0x00) && Number.isFinite(size) && size >= 0) {
       fileCount += 1
-      unpackedSize += size
+      unpackedSize += safeSize
+      if (fullName === 'package/package.json') {
+        embeddedManifestText = tar.subarray(dataStart, dataStart + safeSize).toString('utf8')
+      } else if (fullName === 'package/README.md') {
+        embeddedReadmeText = tar.subarray(dataStart, dataStart + safeSize).toString('utf8')
+      }
     }
-    const dataBlocks = Math.ceil((Number.isFinite(size) && size > 0 ? size : 0) / 512)
-    offset += 512 + dataBlocks * 512
+    const dataBlocks = Math.ceil(safeSize / 512)
+    offset = dataStart + dataBlocks * 512
   }
-  return { fileCount, unpackedSize }
+  return { fileCount, unpackedSize, embeddedManifestText, embeddedReadmeText }
+}
+
+/**
+ * Load a standalone `.tgz` plugin tarball directly by reading its embedded `package/package.json`.
+ * @param {string} tarballPath
+ * @param {{ fallbackManifest?: Record<string, unknown>, fallbackReadme?: string }} [fallback]
+ */
+export function loadTarballPackage(tarballPath, fallback = {}) {
+  const resolvedPath = resolve(tarballPath)
+  if (!existsSync(resolvedPath)) {
+    throw new Error(`Plugin tarball not found at ${resolvedPath}.`)
+  }
+  const tarballBytes = readFileSync(resolvedPath)
+  const shasum = createHash('sha1').update(tarballBytes).digest('hex')
+  const integrity = `sha512-${createHash('sha512').update(tarballBytes).digest('base64')}`
+  const { fileCount, unpackedSize, embeddedManifestText, embeddedReadmeText } = inspectTarballStats(tarballBytes)
+  const manifest = embeddedManifestText
+    ? JSON.parse(embeddedManifestText)
+    : fallback.fallbackManifest
+  if (!manifest || typeof manifest.name !== 'string' || typeof manifest.version !== 'string') {
+    throw new Error(`Tarball ${resolvedPath} does not contain a valid package/package.json`)
+  }
+  const name = String(manifest.name)
+  const version = String(manifest.version)
+  const safeTarballName = `${name.replace(/^@/, '').replace(/\//g, '-')}-${version}.tgz`
+  const readme = embeddedReadmeText || fallback.fallbackReadme || ''
+  const publishedAt = statSync(resolvedPath).mtime.toISOString()
+
+  return {
+    name,
+    version,
+    manifest,
+    tarballPath: resolvedPath,
+    tarballFilename: safeTarballName,
+    tarballBytes,
+    shasum,
+    integrity,
+    fileCount,
+    unpackedSize,
+    readme,
+    publishedAt,
+  }
 }
 
 /**
@@ -91,29 +152,9 @@ export function loadLocalPluginPackage(options) {
     )
   }
 
-  const tarballBytes = readFileSync(tarballPath)
-  const shasum = createHash('sha1').update(tarballBytes).digest('hex')
-  const integrity = `sha512-${createHash('sha512').update(tarballBytes).digest('base64')}`
-  const { fileCount, unpackedSize } = inspectTarballStats(tarballBytes)
-
   const readmePath = resolve(packageDir, 'README.md')
-  const readme = existsSync(readmePath) ? readFileSync(readmePath, 'utf8') : ''
-  const publishedAt = statSync(tarballPath).mtime.toISOString()
-
-  return {
-    name,
-    version,
-    manifest,
-    tarballPath,
-    tarballFilename: safeTarballName,
-    tarballBytes,
-    shasum,
-    integrity,
-    fileCount,
-    unpackedSize,
-    readme,
-    publishedAt,
-  }
+  const fallbackReadme = existsSync(readmePath) ? readFileSync(readmePath, 'utf8') : ''
+  return loadTarballPackage(tarballPath, { fallbackManifest: manifest, fallbackReadme })
 }
 
 function normalizeBasePath(basePath) {
@@ -265,10 +306,40 @@ function isSafeRegistryPath(pathname) {
  * Create the HTTP registry server (does not call `.listen()`).
  */
 export function createRegistryServer(options) {
-  const pkg = loadLocalPluginPackage({
-    packageDir: options.packageDir,
-    tarballPath: options.tarballPath,
-  })
+  const resolvedTarballs = []
+  if (Array.isArray(options.tarballPaths)) {
+    for (const p of options.tarballPaths) {
+      if (p) resolvedTarballs.push(resolve(p))
+    }
+  }
+  if (options.tarballsDir) {
+    const dir = resolve(options.tarballsDir)
+    if (!existsSync(dir)) {
+      throw new Error(`Tarballs directory not found at ${dir}`)
+    }
+    for (const entry of readdirSync(dir).sort()) {
+      if (entry.endsWith('.tgz')) {
+        resolvedTarballs.push(join(dir, entry))
+      }
+    }
+  }
+
+  const packages =
+    resolvedTarballs.length > 0
+      ? resolvedTarballs.map((tgzPath) => loadTarballPackage(tgzPath))
+      : [
+          loadLocalPluginPackage({
+            packageDir: options.packageDir,
+            tarballPath: options.tarballPath,
+          }),
+        ]
+
+  /** @type {Map<string, ReturnType<typeof loadTarballPackage>>} */
+  const packageByName = new Map()
+  for (const item of packages) {
+    packageByName.set(item.name, item)
+  }
+  const pkg = packages[0]
   const tlsEnabled = Boolean(options.tlsCert && options.tlsKey)
   const config = {
     port: options.port ?? 4873,
@@ -397,8 +468,11 @@ export function createRegistryServer(options) {
         sendJson(req, res, 200, {
           ok: true,
           registry: `${baseUrl}/`,
-          packages: [{ name: pkg.name, version: pkg.version }],
-          install: `dsh plugin add ${pkg.name} --registry=${baseUrl}/`,
+          packages: packages.map((item) => ({ name: item.name, version: item.version })),
+          install:
+            packages.length === 1
+              ? `dsh plugin add ${pkg.name} --registry=${baseUrl}/`
+              : packages.map((item) => `dsh plugin add ${item.name} --registry=${baseUrl}/`),
         })
         return
       }
@@ -406,37 +480,36 @@ export function createRegistryServer(options) {
       // Registry search endpoint (e.g. GET /-/v1/search?text=antigravity)
       if (normalizedPath === '/-/v1/search') {
         const query = (parsedUrl.searchParams.get('text') ?? '').trim().toLowerCase()
-        const haystack = [
-          pkg.name,
-          pkg.manifest.description ?? '',
-          ...(Array.isArray(pkg.manifest.keywords) ? pkg.manifest.keywords : []),
-        ]
-          .join(' ')
-          .toLowerCase()
-
-        const objects =
-          !query || haystack.includes(query)
-            ? [
-                {
-                  package: {
-                    name: pkg.name,
-                    scope: 'unscoped',
-                    version: pkg.version,
-                    description: pkg.manifest.description ?? '',
-                    keywords: Array.isArray(pkg.manifest.keywords) ? pkg.manifest.keywords : [],
-                    date: pkg.publishedAt,
-                    links: {
-                      npm: `${baseUrl}/${pkg.name}`,
-                    },
-                  },
-                  score: {
-                    final: 1,
-                    detail: { quality: 1, popularity: 1, maintenance: 1 },
-                  },
-                  searchScore: 100000,
+        const objects = []
+        for (const item of packages) {
+          const haystack = [
+            item.name,
+            item.manifest.description ?? '',
+            ...(Array.isArray(item.manifest.keywords) ? item.manifest.keywords : []),
+          ]
+            .join(' ')
+            .toLowerCase()
+          if (!query || haystack.includes(query)) {
+            objects.push({
+              package: {
+                name: item.name,
+                scope: 'unscoped',
+                version: item.version,
+                description: item.manifest.description ?? '',
+                keywords: Array.isArray(item.manifest.keywords) ? item.manifest.keywords : [],
+                date: item.publishedAt,
+                links: {
+                  npm: `${baseUrl}/${item.name}`,
                 },
-              ]
-            : []
+              },
+              score: {
+                final: 1,
+                detail: { quality: 1, popularity: 1, maintenance: 1 },
+              },
+              searchScore: 100000,
+            })
+          }
+        }
 
         sendJson(req, res, 200, {
           objects,
@@ -446,47 +519,43 @@ export function createRegistryServer(options) {
         return
       }
 
-      // Local plugin packument: GET /dsh-plugin-antigravity
-      if (normalizedPath === `/${pkg.name}`) {
-        const packument = buildPackument(pkg, baseUrl)
-        sendJson(req, res, 200, packument, {
-          etag: `"${pkg.shasum}"`,
-          'cache-control': 'public, max-age=60',
-        })
-        return
-      }
-
-      // Local plugin single-version / dist-tag endpoints
-      if (normalizedPath === `/${pkg.name}/latest` || normalizedPath === `/${pkg.name}/${pkg.version}`) {
-        const versionManifest = buildVersionManifest(pkg, baseUrl)
-        sendJson(req, res, 200, versionManifest, {
-          etag: `"${pkg.shasum}"`,
-          'cache-control': 'public, max-age=60',
-        })
-        return
-      }
-
-      // Local plugin tarball: GET /dsh-plugin-antigravity/-/dsh-plugin-antigravity-0.2.1.tgz
-      if (normalizedPath === `/${pkg.name}/-/${pkg.tarballFilename}`) {
-        res.writeHead(200, {
-          'content-type': 'application/octet-stream',
-          'content-length': String(pkg.tarballBytes.length),
-          etag: `"${pkg.shasum}"`,
-          'cache-control': 'public, max-age=3600',
-          'access-control-allow-origin': '*',
-        })
-        if (req.method === 'HEAD') {
-          res.end()
-        } else {
-          res.end(pkg.tarballBytes)
+      // Match any locally hosted package (packument, version manifest, or tarball)
+      for (const item of packages) {
+        if (normalizedPath === `/${item.name}`) {
+          const packument = buildPackument(item, baseUrl)
+          sendJson(req, res, 200, packument, {
+            etag: `"${item.shasum}"`,
+            'cache-control': 'public, max-age=60',
+          })
+          return
         }
-        return
-      }
-
-      // Unknown version/file under our own package name -> 404 (never fall through to npmjs)
-      if (normalizedPath.startsWith(`/${pkg.name}/`)) {
-        sendJson(req, res, 404, { error: 'Not found' })
-        return
+        if (normalizedPath === `/${item.name}/latest` || normalizedPath === `/${item.name}/${item.version}`) {
+          const versionManifest = buildVersionManifest(item, baseUrl)
+          sendJson(req, res, 200, versionManifest, {
+            etag: `"${item.shasum}"`,
+            'cache-control': 'public, max-age=60',
+          })
+          return
+        }
+        if (normalizedPath === `/${item.name}/-/${item.tarballFilename}` || normalizedPath === `/${item.name}/-/${basename(item.tarballPath)}`) {
+          res.writeHead(200, {
+            'content-type': 'application/octet-stream',
+            'content-length': String(item.tarballBytes.length),
+            etag: `"${item.shasum}"`,
+            'cache-control': 'public, max-age=3600',
+            'access-control-allow-origin': '*',
+          })
+          if (req.method === 'HEAD') {
+            res.end()
+          } else {
+            res.end(item.tarballBytes)
+          }
+          return
+        }
+        if (normalizedPath.startsWith(`/${item.name}/`)) {
+          sendJson(req, res, 404, { error: 'Not found' })
+          return
+        }
       }
 
       // Proxy runtime dependencies (e.g. @agentclientprotocol/sdk, zod, etc.) from upstream
@@ -593,14 +662,15 @@ export function createRegistryServer(options) {
       )
     : http.createServer(handleRequest)
 
-  return { server, pkg, config }
+  return { server, pkg, packages, config }
 }
 
 function parseCliArgs(argv) {
   const result = {
     host: process.env.REGISTRY_HOST || '0.0.0.0',
     port: Number(process.env.REGISTRY_PORT || '4873'),
-    tarballPath: process.env.REGISTRY_TARBALL || '',
+    tarballPaths: process.env.REGISTRY_TARBALL ? [process.env.REGISTRY_TARBALL] : [],
+    tarballsDir: process.env.REGISTRY_TARBALLS_DIR || '',
     publicUrl: process.env.REGISTRY_PUBLIC_URL || '',
     basePath: process.env.REGISTRY_BASE_PATH || '',
     upstream: process.env.REGISTRY_UPSTREAM || DEFAULT_UPSTREAM,
@@ -620,7 +690,8 @@ function parseCliArgs(argv) {
     }
     if (arg === '--host') result.host = next()
     else if (arg === '--port') result.port = Number(next())
-    else if (arg === '--tarball') result.tarballPath = next()
+    else if (arg === '--tarball') result.tarballPaths.push(next())
+    else if (arg === '--tarballs-dir') result.tarballsDir = next()
     else if (arg === '--public-url') result.publicUrl = next()
     else if (arg === '--base-path') result.basePath = next()
     else if (arg === '--upstream') result.upstream = next()
@@ -635,7 +706,8 @@ function parseCliArgs(argv) {
           'Usage: node scripts/npm-registry-server.mjs [options]',
           '  --host <ip>                  Bind address (default: 0.0.0.0)',
           '  --port <port>                Bind port (default: 4873)',
-          '  --tarball <path>             Path to plugin .tgz (default: ./<name>-<version>.tgz)',
+          '  --tarball <path>             Path to plugin .tgz (repeatable to serve multiple editions)',
+          '  --tarballs-dir <dir>         Directory of plugin .tgz files to serve together (e.g. dist/editions)',
           '  --public-url <url>           Override advertised base URL (e.g. https://example.com/npm)',
           '  --base-path <path>           Optional mount prefix (e.g. /npm)',
           '  --tls-cert <path>            PEM certificate path to enable direct HTTPS',
@@ -643,7 +715,7 @@ function parseCliArgs(argv) {
           `  --upstream <url>             Primary upstream npm registry (default: ${DEFAULT_UPSTREAM})`,
           `  --fallback-upstream <url>    Fallback upstream npm registry (default: ${DEFAULT_FALLBACK_UPSTREAM})`,
           '  --no-rewrite-tarballs        Keep upstream dist.tarball URLs unrewritten',
-          '  --no-proxy                   Serve only the local plugin package (no upstream proxy)',
+          '  --no-proxy                   Serve only local plugin packages (no upstream proxy)',
         ].join('\n'),
       )
       process.exit(0)
@@ -674,9 +746,10 @@ if (isMain) {
   const scriptDir = dirname(fileURLToPath(import.meta.url))
   const packageDir = resolve(scriptDir, '..')
 
-  const { server, pkg, config } = createRegistryServer({
+  const { server, packages, config } = createRegistryServer({
     packageDir,
-    tarballPath: cli.tarballPath || undefined,
+    tarballPaths: cli.tarballPaths.length > 0 ? cli.tarballPaths : undefined,
+    tarballsDir: cli.tarballsDir || undefined,
     port: cli.port,
     publicUrl: cli.publicUrl || undefined,
     basePath: cli.basePath || undefined,
@@ -691,9 +764,11 @@ if (isMain) {
   server.listen(cli.port, cli.host, () => {
     const scheme = config.tlsEnabled ? 'https' : 'http'
     const suffix = config.basePath ? `${config.basePath}/` : '/'
-    console.log(`[dsh-registry] Serving ${pkg.name}@${pkg.version} (${pkg.tarballBytes.length} bytes, ${pkg.fileCount} files)`)
-    console.log(`[dsh-registry] Tarball: ${pkg.tarballPath}`)
-    console.log(`[dsh-registry] Integrity: ${pkg.integrity}`)
+    for (const item of packages) {
+      console.log(`[dsh-registry] Serving ${item.name}@${item.version} (${item.tarballBytes.length} bytes, ${item.fileCount} files)`)
+      console.log(`[dsh-registry]   Tarball: ${item.tarballPath}`)
+      console.log(`[dsh-registry]   Integrity: ${item.integrity}`)
+    }
     console.log(`[dsh-registry] Upstream proxy: ${config.proxyUpstream ? `${config.upstream} (fallback: ${config.fallbackUpstream})` : 'disabled'}`)
     console.log(`[dsh-registry] Listening on:`)
     console.log(`  - Local:   ${scheme}://127.0.0.1:${cli.port}${suffix}`)

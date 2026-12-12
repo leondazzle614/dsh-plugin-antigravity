@@ -3,7 +3,6 @@ import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import z from '@deepseek-ai/schemastery'
 import { AgyAcpConnection, type AgyClientCallbacks, type AgySpawnOptions } from './acp-client.js'
 import { AgyAcpAgentController, type AntigravityDriverDeps } from './acp-agent-driver.js'
-import type { AttachmentReader } from './acp-stream.js'
 import {
   AcpSessionStore,
   registerAntigravityCliAccount,
@@ -32,11 +31,13 @@ import {
 } from './http-client.js'
 import { cleanAntigravityToolSchema } from './http-schema.js'
 import {
+  checkAntigravityUpdate,
   ensureAntigravityBinary,
   findAntigravityBinary,
   installAntigravityBinary,
   probeAntigravityVersion,
   resolveEffectiveTransport,
+  updateAntigravityBinary,
 } from './installation.js'
 import { AntigravityLlmAdapter, AntigravityModelCatalog } from './llm-catalog.js'
 import { AntigravityAgentRouter, AntigravityRouterFactory } from './router-factory.js'
@@ -45,6 +46,7 @@ import {
   DEFAULT_HTTP_ANTIGRAVITY_MODELS,
   type AntigravityPluginConfig,
   type AntigravityTransportMode,
+  type AttachmentReader,
 } from './types.js'
 
 export const name = 'dsh-plugin-antigravity'
@@ -232,6 +234,7 @@ export function apply(ctx: Context, rawConfig: Partial<AntigravityPluginConfig>)
     httpClient,
     catalog,
     refreshModels,
+    onStateInvalidated: () => router.disposeAll(),
   }
 
   registerAntigravityCliAccount(ctx, dshHome, config, isolatedDir, httpIntegration)
@@ -252,6 +255,7 @@ export {
   DEFAULT_HTTP_ANTIGRAVITY_MODELS,
   buildAntigravityAuthorizationUrl,
   buildGeminiInnerRequest,
+  checkAntigravityUpdate,
   cleanAntigravityToolSchema,
   clearStoredHttpCredentials,
   ensureAntigravityBinary,
@@ -267,6 +271,7 @@ export {
   resolveEffectiveTransport,
   resolveIsolatedGeminiDir,
   syncUserGeminiCustomizations,
+  updateAntigravityBinary,
 }
 export type {
   AgyClientCallbacks,

@@ -10,12 +10,6 @@ import {
   type ReasoningEffortId,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import type {
-  SessionConfigOption,
-  SessionConfigSelectOption,
-  SessionConfigSelectOptions,
-} from '@agentclientprotocol/sdk'
-import type { AntigravityHttpClient } from './http-client.js'
 import {
   DEFAULT_ANTIGRAVITY_MODELS,
   type AntigravityModelDescriptor,
@@ -23,7 +17,35 @@ import {
   type AntigravityReasoningEffortDescriptor,
 } from './types.js'
 
-type SelectConfigOption = Extract<SessionConfigOption, { type: 'select' }>
+export interface AcpSelectOptionItem {
+  readonly value: string
+  readonly name: string
+  readonly description?: string | null
+}
+
+export interface AcpSelectOptionGroup {
+  readonly options: readonly AcpSelectOptionItem[]
+}
+
+export type AcpSelectOptionList = readonly (AcpSelectOptionItem | AcpSelectOptionGroup)[]
+
+export interface AcpSelectConfigOption {
+  readonly type: 'select'
+  readonly id: string
+  readonly category?: string | null
+  readonly currentValue: string
+  readonly options: AcpSelectOptionList
+}
+
+export type AcpSessionConfigOption =
+  | AcpSelectConfigOption
+  | { readonly type: string; readonly id: string }
+
+export interface AntigravityStreamClient {
+  stream(options: GenerateOptions): AsyncIterable<StreamChunk>
+}
+
+type SelectConfigOption = AcpSelectConfigOption
 
 const FALLBACK_EFFORTS: readonly AntigravityReasoningEffortDescriptor[] =
   DEFAULT_ANTIGRAVITY_MODELS[0]?.efforts ?? [
@@ -32,19 +54,19 @@ const FALLBACK_EFFORTS: readonly AntigravityReasoningEffortDescriptor[] =
     { id: 'high' as ReasoningEffortId, name: 'High' },
   ]
 
-function isSelectConfigOption(opt: SessionConfigOption): opt is SelectConfigOption {
-  return opt.type === 'select'
+function isSelectConfigOption(opt: AcpSessionConfigOption): opt is SelectConfigOption {
+  return opt.type === 'select' && 'options' in opt && 'currentValue' in opt
 }
 
 export function flattenSelectOptions(
-  options: SessionConfigSelectOptions,
-): readonly SessionConfigSelectOption[] {
-  const flat: SessionConfigSelectOption[] = []
+  options: AcpSelectOptionList,
+): readonly AcpSelectOptionItem[] {
+  const flat: AcpSelectOptionItem[] = []
   for (const entry of options) {
     if ('options' in entry && Array.isArray(entry.options)) {
       flat.push(...entry.options)
     } else {
-      flat.push(entry as SessionConfigSelectOption)
+      flat.push(entry as AcpSelectOptionItem)
     }
   }
   return flat
@@ -62,13 +84,13 @@ const EFFORT_FALLBACK_ORDER: Record<string, readonly string[]> = {
  * Returns the exact match if supported, otherwise the closest supported effort, or undefined.
  */
 export function resolveSupportedEffort(
-  configOptions: readonly SessionConfigOption[] | null | undefined,
+  configOptions: readonly AcpSessionConfigOption[] | null | undefined,
   thoughtConfigId: string,
   requested: string,
 ): string | undefined {
   if (!configOptions) return undefined
   const opt = configOptions.find(
-    (entry): entry is SelectConfigOption => entry.id === thoughtConfigId && entry.type === 'select',
+    (entry): entry is SelectConfigOption => entry.id === thoughtConfigId && isSelectConfigOption(entry),
   )
   if (!opt) return undefined
   const allowed = flattenSelectOptions(opt.options).map((item) => item.value)
@@ -171,7 +193,7 @@ export class AntigravityModelCatalog {
    * Merge live ACP `SessionConfigOption[]` metadata into the catalog.
    * Returns true if the visible catalog changed so callers can emit `llm/models-updated`.
    */
-  updateFromConfigOptions(configOptions: readonly SessionConfigOption[] | null | undefined): boolean {
+  updateFromConfigOptions(configOptions: readonly AcpSessionConfigOption[] | null | undefined): boolean {
     if (!configOptions || configOptions.length === 0) return false
 
     const selects = configOptions.filter(isSelectConfigOption)
@@ -271,7 +293,7 @@ export class AntigravityModelCatalog {
 
 export interface AntigravityLlmAdapterOptions {
   readonly effectiveTransport?: 'acp' | 'http'
-  readonly httpClient?: AntigravityHttpClient
+  readonly httpClient?: AntigravityStreamClient
   readonly hasHttpCredentials?: () => boolean
   readonly triggerModelRefresh?: () => void
 }
@@ -287,7 +309,7 @@ export interface AntigravityLlmAdapterOptions {
  */
 export class AntigravityLlmAdapter extends LlmAdapter {
   private readonly effectiveTransport: 'acp' | 'http'
-  private readonly httpClient: AntigravityHttpClient | undefined
+  private readonly httpClient: AntigravityStreamClient | undefined
   private readonly hasHttpCredentials: (() => boolean) | undefined
   private readonly triggerModelRefresh: (() => void) | undefined
 

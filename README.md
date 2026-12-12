@@ -1,110 +1,67 @@
 # dsh-plugin-antigravity
 
-DeepSeek Harness (`dsh`) plugin that integrates Google Antigravity natively across **both desktop and HarmonyOS / mobile**:
+DeepSeek Harness (`dsh`) 的 Google Antigravity 插件仓库。从 `v0.4.0` 起同时提供**两个独立专用发行版**，分别面向鸿蒙 DSH Go 与 DSH Desktop 桌面端：
 
-- **Desktop / Server (`linux`, `darwin`, `win32`)**: Non-destructive per-turn dynamic routing (`AntigravityAgentRouter`) + official `antigravity acp` stdio JSON-RPC subprocess + `LlmAdapter` model catalog.
-- **HarmonyOS DSH Go (`openharmony / arm64`) & Mobile (`transport: 'auto'` or `'http'`)**: Automatically switches to **100% pure-JS direct Google Antigravity Cloud Code HTTPS mode** (zero native CLI binary required!) running natively inside DSH's pure-JS `agent-loop` with Google OAuth PKCE login, auto token refresh, live `v1internal:fetchAvailableModels` discovery, streaming reasoning + `thoughtSignature` replay, tool calling, and multimodal image inputs.
+| 发行版 | 包名 / Release Tag | 运行方式 | 运行时依赖 | 适用平台 |
+| --- | --- | --- | --- | --- |
+| **鸿蒙 DSH Go 专用版** | `dsh-plugin-antigravity-harmonyos`<br>`v0.4.0-harmonyos` | 100% 纯 JS 直连 Google Cloud Code HTTPS，无需 CLI 二进制 | **0 依赖** (`"dependencies": {}`) | 鸿蒙 HarmonyOS DSH Go (`openharmony/arm64`) |
+| **DSH Desktop 桌面专用版** | `dsh-plugin-antigravity-desktop`<br>`v0.4.0-desktop` | 官方原生 `antigravity acp` CLI + 插件管理页自助浏览器登录 + 一键 CLI 版本更新 | `@agentclientprotocol/sdk`, `zod` | macOS / Windows / Linux (DSH Desktop / CLI / Web) |
 
-**Verified compatibility**: 100% pure JS npm package (zero install scripts, zero native addons, ~130 KB tarball) compatible with DSH `>=0.2.2-rc.1 <0.3.0` — tested end-to-end on `0.2.2-rc.1`, `0.2.2-rc.5` (Desktop stable), `0.2.3-alpha.3`, and `0.2.3-alpha.4`.
+> 两个发行版均兼容 DSH `>=0.2.2-rc.1 <0.3.0`，零 `postinstall` 脚本、零原生 C++ addon。
 
-## HarmonyOS / DSH Go Quick Start (Zero Binary, Standalone Phone)
+---
 
-On `openharmony/arm64` (DSH Go 本机引擎), `transport: 'auto'` automatically activates pure-JS Cloud Code HTTPS mode — no `antigravity` CLI binary is needed in `$DSH_HOME/tools/`:
+## 1. DSH Desktop 桌面专用版 (`dsh-plugin-antigravity-desktop`)
 
-1. Send **`/antigravity login`** in chat to get a Google OAuth authorization link (the plugin also best-effort listens on `http://localhost:8085/callback`).
-2. Sign in with Google in your browser:
-   - If the local callback succeeds automatically, you're signed in immediately.
-   - If the browser cannot reach `localhost:8085`, copy the redirected address bar URL (`http://localhost:8085/callback?code=...&state=...`) and send:
-     ```
-     /antigravity login <paste-callback-url-or-code>
-     ```
-   - *(Alternative)* If you already have an Antigravity `refresh_token`, send `/antigravity login --refresh-token <token>`.
-3. Send **`/antigravity models`** to refresh your account's live model list and quota, then select an Antigravity model (badged `HTTPS`) in DSH Go!
+面向 macOS / Windows / Linux 的 **DSH Desktop** 深度优化：
 
-## Architecture
+- **修复旧版登录一直 `running` 的问题**：旧版调用 `antigravity acp --login` 会阻塞等待终端 `stdin` 粘贴授权码导致卡死；现改为通过原生 **ACP JSON-RPC `initialize` → `authenticate`** 自动启动本机 localhost OAuth 回调服务并拉起系统浏览器，点击允许后立即完成并写入隔离凭据目录（支持超时与取消，不再永久卡住）。
+- **插件管理页自助登录**：打开 **DSH Desktop → 插件管理（Plugins）→ Google Antigravity（Desktop 桌面版）**，直接点击 **登录 Google 账号** 即可弹出浏览器授权，同时页面也会显示 **打开登录页面** 与 **取消** 按钮。
+- **插件管理页一键更新 Antigravity CLI**：卡片自动检查当前已安装版本与官方最新版本（如 `v1.5.25 → v1.5.29`），直接点击 **更新 CLI 到 vX.Y.Z**（或在聊天框发送 `/antigravity update`）即可下载、SHA-512 校验并原子切换至最新官方 CLI，同时自动重启旧 ACP 进程。
+- **纯净桌面包**：不含鸿蒙纯 JS HTTP 代码与任何内嵌 OAuth 客户端密钥。
 
-Unlike stateless HTTP LLM adapters, Google Antigravity CLI (`antigravity acp`) is a stateful agent runtime owning its OAuth credentials, built-in tools, system prompt, and execution loop. Extracting its OAuth token for external stateless requests is unsupported and risks account enforcement.
+### 安装与使用（Desktop）
 
-`dsh-plugin-antigravity` integrates natively and **non-destructively** inside DSH:
+1. 从 GitHub Releases 的 **`v0.4.0-desktop`** 下载 `dsh-plugin-antigravity-desktop-0.4.0.tgz`。
+2. 打开 DSH Desktop → 侧边栏 **插件（Plugins）** → **添加插件** → **安装第三方插件**，选择 `.tgz` 包（或自建 npm 源中的 `dsh-plugin-antigravity-desktop`）并启用。
+3. 在同一插件管理页点击 **登录 Google 账号**，按浏览器提示完成授权；后续随时在同一页面点击 **更新 Antigravity CLI** 升级 CLI 版本。
+4. 对话内也支持 `/antigravity status | login | update | models | logout`。
 
-1. **Safe-Fallback Bundle Patch ([`cordis.patch.yml`](./cordis.patch.yml))**: Inserts `id: antigravity-agent-router` **without** disabling core `id: agent-loop`. If this plugin is disabled, unloaded, or ever fails to load, the host's built-in `agent-loop` stays 100% intact and functional.
-2. **Non-Destructive Agent Router ([`src/router-factory.ts`](./src/router-factory.ts))**: Attaches an in-place `AgyAcpAgentController` to every already-live agent (`ctx.agents.list()`) and every newly created/resumed agent via `agent/created` (emitted serially inside `AgentLoop.initializeAgent`'s maintenance window before any turn runs). Unloading/disabling the plugin cleanly restores all original methods on live agents.
-3. **Dynamic Per-Turn Routing ([`src/acp-agent-driver.ts`](./src/acp-agent-driver.ts))**: Inspects `agent.model.current()?.provider` on every `send` / `followup` / `steer`:
-   - `provider !== config.providerId` (e.g. `deepseek`, OpenAI, Anthropic): forwards directly to native `ReactLoopAgent`.
-   - `provider === config.providerId` (`antigravity`): lazily spawns `antigravity acp` for that agent, syncs `model` and `thought_level` via ACP `session/set_config_option`, carries across any messages added by other models in the same session (`<conversation_context_from_other_model>`), streams live `agent/assistant-stream` frames (`agent_thought_chunk`, `agent_message_chunk`, `tool_call`, `tool_call_update`), pairs `tool/call` + `tool/result` on the DSH `Session` log, and forwards `session/request_permission` through `ctx.approval`.
-4. **Live Model Catalog ([`src/llm-catalog.ts`](./src/llm-catalog.ts))**: Registers `AntigravityLlmAdapter` on `ctx.llm` so `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, and any models dynamically returned by ACP `configOptions` appear natively in Desktop / Web UI / CLI model selectors and `session.selectModel()`.
-5. **Isolated Auth, Auto-Install & Desktop/CLI Interop ([`src/installation.ts`](./src/installation.ts), [`src/auth.ts`](./src/auth.ts))**:
-   - Supports Linux (`x64`/`arm64`), macOS (`arm64`/`x64`), and Windows (`x64`/`arm64`, direct `.exe` or archive) with SHA-512 verification into `$DSH_HOME/tools/antigravity-acp/<platform>/`.
-   - Isolates `GEMINI_HOME` per `instanceId` (`$DSH_HOME/providers/antigravity/<sha256>`) with host credential & Electron runtime env keys stripped, optional `~/.gemini` customization sync (`skills/`, `AGENTS.md`, `GEMINI.md`, `config/mcp_config.json`), `AGY_ACP_FORCE_FILE_STORAGE=1`, cross-platform OAuth helper (`.sh` on POSIX without requiring system `node`, `.cmd` via `ELECTRON_RUN_AS_NODE=1` on Windows), atomic cross-process `dsh-acp-sessions.json` persistence, optional `CliAccounts` UI registration (`0.2.3+`), and `/antigravity` chat slash command (`status` / `login` / `logout`, works on all versions including Desktop `0.2.2-rc.5`).
-   - **Desktop ↔ CLI/Web Interop**: Both DSH Desktop (`$DSH_HOME/profiles/desktop`) and DSH CLI/Web/Headless share `$DSH_HOME` tools, Google OAuth credentials, DSH sessions, and ACP session mappings automatically—sign in once and switch freely between Desktop and CLI/Web.
+---
 
-## Installation
+## 2. 鸿蒙 DSH Go 专用版 (`dsh-plugin-antigravity-harmonyos`)
 
-> 完整的打包、上传、macOS / Windows 桌面端安装、Linux/CLI 部署以及 Desktop ↔ CLI 互通步骤请见 [DEPLOY.md](./DEPLOY.md)。
+面向鸿蒙 **DSH Go**（`openharmony/arm64`）极致裁剪：
 
-### 1. DSH Desktop (macOS / Windows — `0.2.2-rc.1+` & `0.2.3+`)
+- **零外部 npm 运行时依赖**（`"dependencies": {}`），移除了 `@agentclientprotocol/sdk`、`zod` 及全部桌面 ACP/CLI 下载代码，包体小、安装极快。
+- **零二进制纯 JS HTTPS 引擎**：内置 Google OAuth PKCE 登录、Token 自动刷新、动态模型与配额发现（`fetchAvailableModels`）、固定档位思考预算处理、Pro/Ultra 自动锁定 `daily-cloudcode-pa.googleapis.com`、长对话 `systemInstruction` 兼容以及 `/antigravity probe` 诊断。
+- **凭据平滑继承**：沿用 `$DSH_HOME/providers/antigravity/<sha256(instanceId)>`，从旧版 `dsh-plugin-antigravity` 升级无需重新登录。
 
-- **Recommended (UI)**: Open DSH Desktop → sidebar **Plugins (插件)** → **Add plugin (添加插件)** → **Install third-party plugin (安装第三方插件)**, and enter `dsh-plugin-antigravity` (from npm registry) or the `.tgz` tarball path. Click **Enable** (restarting Desktop is optional; live agents attach dynamically).
-- **Desktop Bundled CLI**: In Desktop menu run **Manage dsh command… (管理 dsh 命令…)**, launch Desktop once to initialize `$DSH_HOME/profiles/desktop`, **fully quit Desktop**, then run:
-  ```bash
-  dsh plugin --profile desktop add dsh-plugin-antigravity
-  # or local tarball:
-  dsh plugin --profile desktop add /path/to/dsh-plugin-antigravity-0.2.1.tgz
-  ```
-  *(Note: npm-installed `dsh` cannot modify `--profile desktop`; always use Desktop's Plugins page or Desktop's bundled `dsh` command.)*
+### 安装与使用（HarmonyOS DSH Go）
 
-### 2. DSH CLI / Web / Headless / ACP (Linux / macOS / Windows)
+1. 从 GitHub Releases 的 **`v0.4.0-harmonyos`** 下载 `dsh-plugin-antigravity-harmonyos-0.4.0.tgz` 并安装启用。
+2. 在任意对话发送 **`/antigravity login`** 获取 Google 授权短链接（或完整链接代码块）。
+3. 在系统浏览器中完成授权，跳转到 `http://localhost:8085/callback?...` 后复制地址栏完整链接，回到对话发送：
+   ```
+   /antigravity login <回调链接>
+   ```
+4. 发送 **`/antigravity models`** 刷新实时模型与配额，在模型选择器中切换到 Antigravity 模型即可使用。
+
+---
+
+## 本地构建、打包双版本与多包私服
 
 ```bash
-dsh plugin --profile web add dsh-plugin-antigravity
-dsh plugin --profile headless add dsh-plugin-antigravity
+pnpm run build          # 编译统一源码 -> lib/
+pnpm run typecheck      # TypeScript 类型检查
+pnpm run pack:editions  # 独立编译、审计并打包 HarmonyOS & Desktop 两个专用 .tgz -> dist/editions/
+pnpm test               # 运行全部单测、双版本隔离与真实 Antigravity CLI 登录验证测试
 ```
 
-### 3. Sign in (Shared Across Desktop & CLI/Web)
-
-- **All DSH versions (including Desktop `0.2.2-rc.5`)**: Type **`/antigravity login`** directly in any DSH chat box (automatically downloads the official Antigravity CLI if missing, opens your browser for Google OAuth, and saves credentials into `$DSH_HOME`). Check status anytime with `/antigravity status`, or sign out with `/antigravity logout`.
-- **DSH `0.2.3-alpha.x+` UI**: You can also open sidebar **Plugins (插件)** → **`dsh-plugin-antigravity`** → click **Sign in with Google (登录 Google 账号)**.
-- **Terminal fallback (macOS / Linux)**:
-  ```bash
-  # default instanceId ('default') hash = 37a8eec1ce19687d132fe29051dca629d164e2c4958ba141d5f4133a33f0688f
-  GEMINI_HOME="$HOME/.dsh/providers/antigravity/37a8eec1ce19687d132fe29051dca629d164e2c4958ba141d5f4133a33f0688f" \
-  AGY_ACP_FORCE_FILE_STORAGE=1 \
-  SSH_CONNECTION="127.0.0.1 1 127.0.0.1 22" \
-    antigravity acp --login \
-      --gemini-dir "$HOME/.dsh/providers/antigravity/37a8eec1ce19687d132fe29051dca629d164e2c4958ba141d5f4133a33f0688f" \
-      --app-data-dir antigravity
-  ```
-
-## Configuration
-
-Available options under `config` for `id: antigravity-agent-router` in a profile's `cordis.yml` / patch:
-
-| Option | Default | Description |
-| --- | --- | --- |
-| `providerId` | `'antigravity'` | Provider route ID registered with `ctx.llm` |
-| `displayName` | `'Antigravity'` | Display name shown in DSH selectors |
-| `instanceId` | `'default'` | Hashed for isolated `GEMINI_HOME` under `$DSH_HOME` |
-| `transport` | `'auto'` | `'auto'` (ACP on desktop, pure-JS HTTPS on `openharmony`/mobile), `'acp'`, or `'http'` |
-| `binaryPath` | unset | Explicit path to `antigravity` / `agy` executable (ACP mode) |
-| `geminiDir` | unset | Explicit `GEMINI_HOME` directory override |
-| `appDataDir` | `'antigravity'` | Passed to `antigravity acp --app-data-dir` |
-| `autoDownload` | `true` | Auto-download official Antigravity CLI when missing (ACP mode) |
-| `linkUserSkills` | `true` | Symlink `~/.gemini` `skills`, `AGENTS.md`, `GEMINI.md`, `config/mcp_config.json` |
-| `authMethod` | `'oauth-personal'` | `'oauth-personal' \| 'oauth-business' \| 'gemini-api-key' \| 'agent-platform'` |
-| `apiKeyEnv` | unset | Env var holding `GEMINI_API_KEY` when `authMethod: 'gemini-api-key'` |
-| `cloudCodeBaseUrls` | unset | Optional override for Cloud Code HTTPS endpoints in pure-JS `http` mode |
-| `userAgentVersion` | `'2.23.0'` | Optional User-Agent version for pure-JS Cloud Code HTTPS mode |
-| `refreshToken` | unset | Optional Google Antigravity `refresh_token` for non-interactive pure-JS HTTPS login |
-| `refreshTokenEnv` | `'ANTIGRAVITY_REFRESH_TOKEN'` | Env var containing `refresh_token` for pure-JS HTTPS mode |
-| `projectId` | unset | Optional explicit Google Cloud Code project ID override |
-| `disableTelemetry` | `true` | Pass `--disable-telemetry` to `antigravity acp` |
-| `defaultModel` | `'gemini-4-hydrogen'` | Initial default model before live discovery |
-| `systemPromptAppend` | unset | Extra prompt text appended to ACP or HTTPS requests |
-
-## Development
+如需通过内建轻量 npm registry 同时托管两个专用版：
 
 ```bash
-pnpm run build      # Compile TypeScript -> lib/
-pnpm run typecheck  # Type-check without emit
-pnpm test           # Run unit + mock-ACP E2E + hot-reload/fallback + binary smoke tests
+node scripts/npm-registry-server.mjs --tarballs-dir dist/editions --port 4873
 ```
+
+更详细的部署与运维说明请参见 [DEPLOY.md](./DEPLOY.md)。

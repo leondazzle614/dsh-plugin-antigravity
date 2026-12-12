@@ -1,4 +1,12 @@
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+
+export interface AttachmentReader {
+  readImage(
+    ref: ImageAttachmentRef,
+    signal?: AbortSignal,
+  ): Promise<{ readonly bytes: Uint8Array; readonly ref: { readonly mediaType: string } }>
+}
 
 export type AntigravityAuthMethod =
   | 'oauth-personal'

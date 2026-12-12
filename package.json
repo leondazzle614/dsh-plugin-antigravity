@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-antigravity",
-  "version": "0.3.7",
+  "version": "0.4.0",
   "description": "DeepSeek Harness (DSH) native Google Antigravity plugin (desktop ACP + pure-JS Cloud Code HTTPS for HarmonyOS/mobile)",
   "license": "MIT",
   "keywords": [
@@ -44,6 +44,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pack:editions": "node scripts/pack-editions.mjs",
     "test": "node --import ./tests/helpers/dsh-loader.mjs --test tests/*.test.mjs"
   },
   "dependencies": {

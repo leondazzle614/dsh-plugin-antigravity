@@ -1,5 +1,7 @@
 node_modules/
 lib/
+dist/
+.tmp-editions-build/
 *.tgz
 *.tar.gz
 *.sha256

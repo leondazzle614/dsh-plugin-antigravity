@@ -15,7 +15,6 @@ import {
   type TokenUsage,
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
-import type { AttachmentReader } from './acp-stream.js'
 import {
   AntigravityHttpAuthManager,
   buildAntigravityUserAgent,
@@ -29,6 +28,7 @@ import type {
   AntigravityModelDescriptor,
   AntigravityPluginConfig,
   AntigravityReasoningEffortDescriptor,
+  AttachmentReader,
 } from './types.js'
 
 export const DUMMY_THOUGHT_SIGNATURE = 'skip_thought_signature_validator'

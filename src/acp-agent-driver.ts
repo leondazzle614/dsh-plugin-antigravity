@@ -61,7 +61,7 @@ import {
   AcpSessionStore,
   buildAntigravityEnv,
   syncUserGeminiCustomizations,
-} from './auth.js'
+} from './desktop-auth.js'
 import { ensureAntigravityBinary } from './installation.js'
 import { resolveSupportedEffort, type AntigravityModelCatalog } from './llm-catalog.js'
 import type { AntigravityPluginConfig } from './types.js'

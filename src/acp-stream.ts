@@ -8,6 +8,8 @@ import type {
 import type { AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { AttachmentReader } from './types.js'
+export type { AttachmentReader } from './types.js'
 import {
   AssistantStreamAccumulator,
   BlockAssembler,
@@ -41,13 +43,6 @@ export function extractTextContent(
   }
   const joined = parts.join(separator)
   return options?.trim ? joined.trim() : joined
-}
-
-export interface AttachmentReader {
-  readImage(
-    ref: ImageAttachmentRef,
-    signal?: AbortSignal,
-  ): Promise<{ readonly bytes: Uint8Array; readonly ref: { readonly mediaType: string } }>
 }
 
 interface OpenBlock {
